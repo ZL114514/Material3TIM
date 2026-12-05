@@ -16,6 +16,7 @@ import com.material3tim.data.model.ChatMessage
 import com.material3tim.data.model.ChatMessageType
 import com.material3tim.data.model.ChatPart
 import com.material3tim.data.model.ChatPartKind
+import com.material3tim.data.model.QqFaceEmoji
 import com.material3tim.data.model.ChatPreviewTag
 import com.material3tim.data.model.SuperEmojiItem
 import com.material3tim.data.model.SystemFaceItem
@@ -4561,6 +4562,14 @@ internal object TimBridge {
         return element
     }
 
+    /** 通知快捷回复：确保目标会话的 Contact 已就绪（后台新进程里缓存是空的）。 */
+    internal fun prepareReplyChat(chatId: String): Boolean {
+        if (!ensureServices()) return false
+        val meta = ensureChatContext(chatId) ?: return false
+        if (contacts[chatId] == null) ensureKernelContact(chatId, meta)
+        return contacts[chatId] != null
+    }
+
     /** 发送文本消息。阻塞，需在 IO 线程调用。 */
     fun sendTextMessage(chatId: String, text: String): Boolean {
         if (!isHost) return false
@@ -4574,6 +4583,7 @@ internal object TimBridge {
                 Regex("\\[([^\\[\\]]{1,12})\\]").findAll(text).forEach { match ->
                     val desc = match.groupValues[1]
                     val token = catalog[desc] ?: return@forEach
+                    rememberQuickReplyFace(desc, token.serverId)
                     val start = match.range.first
                     if (start > last) elements.add(buildTextElement(cl, text.substring(last, start)))
                     elements.add(buildFaceElement(cl, token, desc))
@@ -8959,6 +8969,116 @@ internal object TimBridge {
             )
             false
         }
+    }
+
+    /** 快捷回复里的 QQ 小黄脸：按描述找 serverId 直接发 FaceElement，避免当文本发出去。 */
+    private var systemFaceDescCache: Map<String, SystemFaceItem>? = null
+
+    internal fun sendQuickFace(chatId: String, desc: String): Boolean {
+        val name = normalizeFaceText(desc)
+        if (name.isBlank()) return false
+        val map = systemFaceDescCache ?: runCatching {
+            loadSystemFaces()?.associateBy { normalizeFaceText(it.desc) }
+        }.getOrNull()
+        if (map != null) systemFaceDescCache = map
+        val face = map?.get(name)
+        if (face != null) {
+            Log.i(TAG, "quickFace: desc=$name serverId=${face.serverId}")
+            if (sendSystemFace(chatId, face.serverId, name)) return true
+            Log.w(TAG, "quickFace: sysFace failed, try super desc=$name")
+        }
+        // 424/428 这类是超级表情，不在普通小黄脸表里。
+        val superMap = superEmojiDescCache ?: runCatching {
+            loadSuperEmojis()?.associateBy { normalizeFaceText(it.desc) }
+        }.getOrNull()
+        if (superMap != null) superEmojiDescCache = superMap
+        val superFace = superMap?.get(name)
+        if (superFace != null) {
+            Log.i(TAG, "quickFace: super desc=$name serverId=${superFace.serverId}")
+            return sendSuperEmoji(
+                chatId,
+                superFace.serverId,
+                name,
+                superFace.packId,
+                superFace.stickerId,
+                superFace.stickerType,
+            )
+        }
+        // 最近表情里存过的 serverId（loadSuperEmojis 列表可能漏掉新超级表情）。
+        val rememberedServerId = quickFaceServerIds()[name]
+            ?: KNOWN_SUPER_FACE_IDS[name]
+            ?: 0
+        if (rememberedServerId > 0) {
+            val info = timSuperEmojiInfo(rememberedServerId)
+            if (info != null) {
+                Log.i(TAG, "quickFace: remembered super desc=$name serverId=$rememberedServerId")
+                return sendSuperEmoji(
+                    chatId,
+                    info.serverId,
+                    name,
+                    info.packId,
+                    info.stickerId,
+                    info.stickerType,
+                )
+            }
+            Log.i(TAG, "quickFace: remembered sysFace desc=$name serverId=$rememberedServerId")
+            if (sendSystemFace(chatId, rememberedServerId, name)) return true
+        }
+        Log.w(TAG, "quickFace: desc not found: $name")
+        return false
+    }
+
+    private var superEmojiDescCache: Map<String, SuperEmojiItem>? = null
+
+    /** 快捷回复 choice 显示的是超级表情近似 Unicode，发送时反查名字发真实超级表情。 */
+    internal fun superFaceNameForUnicode(text: String): String? =
+        QqFaceEmoji.superNameForUnicode(text)
+
+    /** 仅当 Unicode 唯一对应一个表情时才反查（多对一会返回 null，避免发错脸）。 */
+    internal fun uniqueFaceNameForUnicode(text: String): String? =
+        QqFaceEmoji.uniqueNameForUnicode(text)
+            ?: QqFaceEmoji.superNameForUnicode(text)
+
+    internal fun decodeQuickChoice(text: String): Pair<String, Int>? =
+        QqFaceEmoji.decodeChoice(text)
+
+    /** 按 serverId 直接发超级/普通表情（通知 choice 的零宽编码反查结果）。 */
+    internal fun sendQuickFaceByServerId(chatId: String, serverId: Int): Boolean {
+        if (serverId <= 0) return false
+        // 同一个数字 id 可能同时出现在普通表和超级表里（如 424/428）。
+        // 带真实 packId/stickerId 的才是超级表情，必须先判断它，否则会发成另一张普通脸。
+        val info = timSuperEmojiInfo(serverId)
+        val hasStickerId = info != null &&
+            info.packId.isNotBlank() && info.packId != "0" &&
+            info.stickerId.isNotBlank() && info.stickerId != "0"
+        if (hasStickerId && info != null) {
+            Log.i(
+                TAG,
+                "quickFace: encoded super serverId=$serverId desc=${info.desc} " +
+                    "pack=${info.packId} sticker=${info.stickerId}",
+            )
+            return sendSuperEmoji(
+                chatId,
+                info.serverId,
+                info.desc,
+                info.packId,
+                info.stickerId,
+                info.stickerType,
+            )
+        }
+        systemFaceItem(serverId)?.let { face ->
+            Log.i(TAG, "quickFace: encoded sysFace serverId=$serverId desc=${face.desc}")
+            return sendSystemFace(chatId, serverId, face.desc)
+        }
+        Log.i(TAG, "quickFace: encoded sysFace fallback serverId=$serverId")
+        return sendSystemFace(chatId, serverId, "")
+    }
+
+    /** 快捷回复表情发不出去时的兜底：能映射成 Unicode 就发 emoji 文本，否则保留原 token。 */
+    internal fun quickFaceFallbackText(token: String): String {
+        val name = normalizeFaceText(token)
+        if (name.isBlank()) return token
+        return QQ_FACE_UNICODE[name] ?: token
     }
 
     /** 加载 QQ 超级表情列表（TIM QQSysFaceResImpl.getAniStickerOrderList + Lottie 路径）。阻塞。 */
@@ -20845,6 +20965,171 @@ internal object TimBridge {
 
     /** 已发过通知的 msgId 去重（限长，避免内存增长）。 */
     private val notifiedMsgIds = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
+
+    // 快捷回复：自定义常用语 + 最近收到的 QQ 小黄脸
+    private const val QUICK_REPLY_TEXTS_KEY = "quick_reply_texts"
+    private const val QUICK_REPLY_FACES_KEY = "quick_reply_faces"
+    private const val QUICK_REPLY_FACE_IDS_KEY = "quick_reply_face_ids"
+    private val DEFAULT_QUICK_REPLY_TEXTS = emptyList<String>()
+
+    /** QQ 小黄脸描述 → Unicode（共享目录，覆盖 TIM 4.1.0 全部 146 个系统表情）。 */
+    private val QQ_FACE_UNICODE = QqFaceEmoji.unicode
+
+    /** 有些版本的 FaceElement.faceText 自带 `/` 或方括号，统一去掉。 */
+    private fun normalizeFaceText(raw: String): String = QqFaceEmoji.normalize(raw)
+
+    /** loadSuperEmojis 列表偶发漏项时的已知超级表情兜底（日志确认过的 serverId）。 */
+    private val KNOWN_SUPER_FACE_IDS = mapOf(
+        "自信学霸" to 491,
+        "摇花手" to 428,
+    )
+
+    private fun qqFaceDisplay(faceText: String): String = QqFaceEmoji.display(faceText)
+
+    /** RemoteInput choice：普通/超级表情都尽量显示近似 emoji，点选后反查发送真表情。 */
+    private fun faceChoiceText(faceText: String): String =
+        QqFaceEmoji.display("[${normalizeFaceText(faceText)}]")
+
+    private var systemFaceServerCache: Map<Int, String>? = null
+    private var systemFaceItemCache: Map<Int, SystemFaceItem>? = null
+
+    /** FaceElement.faceIndex → TIM 本地小黄脸资源（imagePath 是 APK/缓存里的 PNG）。 */
+    private fun systemFaceItem(serverId: Int): SystemFaceItem? {
+        if (serverId <= 0) return null
+        systemFaceItemCache?.get(serverId)?.let { return it }
+        val map = runCatching {
+            loadSystemFaces()?.associateBy { it.serverId }
+        }.getOrNull()
+        if (map != null) systemFaceItemCache = map
+        return map?.get(serverId)
+    }
+
+    /** FaceElement.faceText 为空时，用 faceIndex 去 TIM 的系统表情表反查描述。 */
+    private fun systemFaceDesc(serverId: Int): String {
+        if (serverId <= 0) return ""
+        systemFaceServerCache?.get(serverId)?.let { return it }
+        val map = runCatching {
+            loadSystemFaces()
+                ?.mapNotNull { item ->
+                    val desc = normalizeFaceText(item.desc)
+                    if (desc.isBlank()) null else item.serverId to desc
+                }
+                ?.toMap()
+        }.getOrNull()
+        if (map != null) systemFaceServerCache = map
+        return map?.get(serverId).orEmpty()
+    }
+
+    private fun quickReplyPrefs() = runCatching {
+        AppEnvironment.context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+    }.getOrNull()
+
+    /** 自定义常用语里的 `[表情]` → Unicode，仅用于通知候选显示；超级表情保留 token。 */
+    private fun renderQuickReplyText(raw: String): String {
+        if ('[' !in raw) return raw
+        return Regex("""\[([^\[\]]{1,12})\]""").replace(raw) { match ->
+            QqFaceEmoji.display(match.value)
+        }
+    }
+
+    private fun quickReplyTexts(): List<String> {
+        val raw = quickReplyPrefs()?.getString(QUICK_REPLY_TEXTS_KEY, null)
+            ?: return DEFAULT_QUICK_REPLY_TEXTS
+        return raw.split('\n').map { it.trim() }.filter { it.isNotBlank() }.take(8)
+            .ifEmpty { DEFAULT_QUICK_REPLY_TEXTS }
+    }
+
+    private fun quickReplyFaces(): List<String> {
+        val raw = quickReplyPrefs()?.getString(QUICK_REPLY_FACES_KEY, null) ?: return emptyList()
+        return raw.split('\n')
+            .map { normalizeFaceText(it) }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(8)
+    }
+
+    /** 记录最近收到的 QQ 表情，作为通知快捷回复的候选。 */
+    private fun rememberQuickReplyFace(faceText: String, serverId: Int = 0) {
+        val text = normalizeFaceText(faceText)
+        if (text.isBlank()) return
+        runCatching {
+            val prefs = quickReplyPrefs() ?: return
+            val current = LinkedHashSet(quickReplyFaces())
+            current.remove(text)
+            current.add(text)
+            while (current.size > 8) current.remove(current.first())
+            prefs.edit().putString(QUICK_REPLY_FACES_KEY, current.joinToString("\n")).apply()
+            if (serverId > 0) {
+                val ids = quickFaceServerIds().toMutableMap()
+                ids[text] = serverId
+                // 不按最近 8 个过滤：通知里的旧 choice 可能在列表淘汰后仍然存在。
+                val encoded = ids.entries.toList()
+                    .takeLast(200)
+                    .joinToString("\n") { "${it.key}=${it.value}" }
+                prefs.edit().putString(QUICK_REPLY_FACE_IDS_KEY, encoded).apply()
+            }
+        }
+    }
+
+    /** 表情描述 → 本地图片（普通小黄脸/超级表情静态图），气泡里直接显示图片。 */
+    private fun quickFaceServerId(name: String): Int {
+        quickFaceServerIds()[name]?.let { return it }
+        KNOWN_SUPER_FACE_IDS[name]?.let { return it }
+        val sys = systemFaceItemCache?.values
+            ?.firstOrNull { normalizeFaceText(it.desc) == name }
+            ?: runCatching {
+                loadSystemFaces()?.firstOrNull { normalizeFaceText(it.desc) == name }
+            }.getOrNull()
+        return sys?.serverId ?: 0
+    }
+
+    /** 按 serverId 取任意表情的本地静态图（普通表、超级静态图、TIM 表情资源）。 */
+    private fun faceImagePathByServerId(serverId: Int): String? {
+        if (serverId <= 0) return null
+        systemFaceItem(serverId)?.imagePath?.let { return it }
+        val info = runCatching { timSuperEmojiInfo(serverId) }.getOrNull()
+        if (info != null) {
+            val (_, static) = superEmojiAssetPaths(
+                info.serverId,
+                info.packId,
+                info.stickerId,
+                "",
+                "",
+            )
+            if (!static.isNullOrBlank()) return static
+            info.imagePath?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        return systemFacePngPath(serverId)
+    }
+
+    private fun quickFaceImagePath(name: String): String? {
+        val id = quickFaceServerId(name)
+        val byId = faceImagePathByServerId(id)
+        val byDesc = byId ?: runCatching {
+            val sys = systemFaceItemCache?.values
+                ?.firstOrNull { normalizeFaceText(it.desc) == name }
+                ?: loadSystemFaces()
+                    ?.firstOrNull { normalizeFaceText(it.desc) == name }
+            sys?.imagePath
+        }.getOrNull()
+        Log.i(
+            TAG,
+            "bubble: face image name=$name id=$id path=${byDesc?.takeLast(40) ?: "-"}",
+        )
+        return byDesc
+    }
+
+    private fun quickFaceServerIds(): Map<String, Int> {
+        val raw = quickReplyPrefs()?.getString(QUICK_REPLY_FACE_IDS_KEY, null) ?: return emptyMap()
+        return raw.split('\n').mapNotNull { line ->
+            val index = line.lastIndexOf('=')
+            if (index <= 0) return@mapNotNull null
+            val name = normalizeFaceText(line.substring(0, index))
+            val id = line.substring(index + 1).toIntOrNull() ?: return@mapNotNull null
+            if (name.isBlank()) null else name to id
+        }.toMap()
+    }
+
 
     private val notifyExecutor =
         java.util.concurrent.Executors.newSingleThreadExecutor { r ->

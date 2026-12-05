@@ -33,6 +33,7 @@ internal object TimUiHook {
         hookActivityResult(module, classLoader)
         hookExternalJump(module, classLoader)
         hookAnnouncementResponse(module, classLoader)
+        ReplyReceiver.install(module, classLoader)
         Log.i(TAG, "TIM lifecycle hooks installed")
     }
 
