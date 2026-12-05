@@ -2743,6 +2743,55 @@ internal object TimBridge {
     }
 
     /**
+     * 离线推送点击：把推送里的 `(chatType, uin)` 还原成模块 chatId。
+     *
+     * MiPush 的 client_data 只带 UIN，而 TIM NT 的单聊 chatId 是 `tim_1_<uid>`：
+     * 1) 先查最近会话缓存（已加载时最准确，单聊/群聊都能命中）；
+     * 2) 群聊：群号就是 chatId 后缀，可直接构造；
+     * 3) 单聊：用 QRoute `IRelationNTUinAndUidApi.getUidFromUin` 映射 uid，失败返回 null
+     *    （宁可不跳，也别构造出内核 Contact 识别不了的 chatId）。
+     *
+     * @param allowLoad true 时允许阻塞加载最近会话（调用方必须在 IO 线程）；
+     *                  通知点击线程传 false，避免阻塞广播。
+     */
+    internal fun chatIdForPushPeer(chatType: Int, peerUin: Long, allowLoad: Boolean): String? {
+        if (chatType <= 0 || peerUin <= 0L) return null
+        fun cachedChatId(): String? = chatMeta.entries.firstOrNull { (_, meta) ->
+            meta.chatType == chatType && meta.peerUin == peerUin
+        }?.key
+
+        cachedChatId()?.let { return it }
+        if (allowLoad) {
+            // TIM 刚被推送拉起时最近会话/内核可能还没就绪；两次加载尝试覆盖冷启动。
+            repeat(2) { attempt ->
+                runCatching { loadRecentChats() }
+                cachedChatId()?.let { return it }
+                if (chatType == 1) {
+                    uidFromUinForPush(peerUin)?.let { return "tim_1_$it" }
+                }
+                if (attempt == 0) runCatching { Thread.sleep(600L) }
+            }
+        }
+        if (chatType == 2) return "tim_2_$peerUin"
+        if (chatType != 1) return null
+        return uidFromUinForPush(peerUin)?.let { "tim_1_$it" }
+    }
+
+    /** QRoute `IRelationNTUinAndUidApi.getUidFromUin`（TIM 自己的 uin→uid 映射）。 */
+    private fun uidFromUinForPush(uin: Long): String? {
+        val (api, _) = qrouteApiClass("com.tencent.relation.common.api.IRelationNTUinAndUidApi")
+            ?: return null
+        return runCatching {
+            val method = api.javaClass.methods.firstOrNull { candidate ->
+                candidate.name == "getUidFromUin" &&
+                    candidate.parameterCount == 1 &&
+                    candidate.parameterTypes[0] == String::class.java
+            } ?: return@runCatching null
+            (method.invoke(api, uin.toString()) as? String)?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
+    /**
      * 轻量解析扁平参数版的撤回回调 `onMsgRecall(int chatType, String peerUid, long msgId)`：
      * 参数里没有 MsgRecord。解析成功则 emit 带 chatId/msgId 的 RECALL 事件 + 去抖刷新；
      * 解析失败返回 false，交给通用逻辑（chatId=null 事件 + 刷新）。
@@ -2827,6 +2876,10 @@ internal object TimBridge {
         return true
     }
 
+    /** 后台期间只标记，回前台补刷一次（避免息屏后消息风暴反复 loadRecentChats 耗电）。 */
+    @Volatile
+    private var liveRefreshPendingWhileBackground = false
+
     @Volatile
     private var repostedOnce = false
 
@@ -2841,11 +2894,23 @@ internal object TimBridge {
         }
     }
 
+    /** 回到前台时补刷后台期间积压的会话列表变化。 */
+    fun onAppForeground() {
+        if (!liveRefreshPendingWhileBackground) return
+        liveRefreshPendingWhileBackground = false
+        scheduleLiveChatsRefresh(force = true)
+    }
+
     /**
      * 合并去抖后，在后台单线程刷新会话列表（ChatViewModel 订阅 LiveChats.liveFlow）。
      * trailing debounce：刷新期间的新事件不会立即再排，而是等本轮结束再完整等一个 debounce。
+     * 非前台时只记 pending：消息风暴里每次刷新 200 个会话（含头像/标签）很耗 CPU。
      */
-    private fun scheduleLiveChatsRefresh() {
+    private fun scheduleLiveChatsRefresh(force: Boolean = false) {
+        if (!force && !AppUiState.isForeground) {
+            liveRefreshPendingWhileBackground = true
+            return
+        }
         synchronized(liveRefreshLock) {
             liveRefreshScheduledCount++
             if (liveRefreshInFlight) return
@@ -22362,6 +22427,119 @@ internal object TimBridge {
             cancelNativeChatNotifications(manager, context.packageName)
         }.onFailure { Log.w(TAG, "notify: notify() failed chat=$chatId: ${it.javaClass.simpleName} ${it.message}") }
     }
+
+    /**
+     * MiPush 离线推送（TIM 进程刚被广播拉起）的兜底通知。
+     *
+     * 系统里已有 SDK 展示的同标题通知时不重复发。点击走 [notificationPendingIntent]
+     * 同款 SplashActivity 深链；拿不到 chatId 时带 push chatType/uin，由 TimUiHook 解析。
+     *
+     * @return true 表示模块已发出通知。
+     */
+    internal fun postMiPushNotification(
+        context: Context,
+        messageId: String,
+        notifyId: Int,
+        title: String,
+        content: String,
+        chatId: String?,
+        chatType: Int,
+        peerUin: Long,
+    ): Boolean {
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE)
+            as? android.app.NotificationManager ?: return false
+        ensureNotifyChannel(context)
+        // SDK 可能已经在系统里展示了同一条推送（通知 id 或标题一致），避免双通知。
+        val sdkShown = runCatching {
+            manager.activeNotifications.orEmpty().any { item ->
+                val samePkg = item.packageName == context.packageName ||
+                    item.packageName == "com.xiaomi.xmsf"
+                if (!samePkg) return@any false
+                if (notifyId != 0 && item.id == notifyId) return@any true
+                title.isNotBlank() && item.notification.extras
+                    ?.getCharSequence(android.app.Notification.EXTRA_TITLE)
+                    ?.toString() == title
+            }
+        }.getOrDefault(false)
+        if (sdkShown) {
+            Log.i(TAG, "notify: mipush already shown by sdk notifyId=$notifyId title=${title.take(30)}")
+            return false
+        }
+        val info = chatId?.let { notifyChatInfo(it) }
+        val body = content.replace('\n', ' ').take(80).ifBlank { "[新消息]" }
+        val builder = if (android.os.Build.VERSION.SDK_INT >= 26) {
+            android.app.Notification.Builder(context, NOTIFY_CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            android.app.Notification.Builder(context)
+        }
+        applySmallIcon(builder)
+        val nowMs = System.currentTimeMillis()
+        builder.setContentTitle(title.take(40).ifBlank { info?.name ?: "新消息" })
+            .setContentText(body)
+            .setWhen(nowMs)
+            .setShowWhen(true)
+            .setAutoCancel(true)
+            .setCategory(android.app.Notification.CATEGORY_MESSAGE)
+        pushPendingIntent(context, chatId, chatType, peerUin)?.let { builder.setContentIntent(it) }
+        if (chatId != null && info != null) {
+            val preview = NotifyPreview(
+                isMe = false,
+                sender = if (info.isGroup) "群消息" else "对方",
+                senderUid = "",
+                senderUin = 0L,
+                summary = body,
+            )
+            buildMessagingStyle(context, chatId, info, appendNotifyLine(chatId, preview, nowMs))
+                ?.let { builder.setStyle(it) }
+            replyAction(context, chatId)?.let { builder.addAction(it) }
+        }
+        val notification = builder.build()
+        val id = chatId?.hashCode() ?: (messageId.ifBlank { "mipush_$notifyId" }).hashCode()
+        return runCatching {
+            manager.notify(id, notification)
+            lastModuleNotifyAt = android.os.SystemClock.uptimeMillis()
+            Log.i(
+                TAG,
+                "notify: mipush post id=$id notifyId=$notifyId chat=${chatId ?: "-"} " +
+                    "title=${title.take(30)} body=$body",
+            )
+            cancelNativeChatNotifications(manager, context.packageName)
+            true
+        }.onFailure {
+            Log.w(TAG, "notify: mipush post failed: ${it.javaClass.simpleName} ${it.message}")
+        }.getOrDefault(false)
+    }
+
+    /** 离线推送的点击 PendingIntent：有 chatId 直接带，否则带 chatType/uin 让 UI 解析。 */
+    private fun pushPendingIntent(
+        context: Context,
+        chatId: String?,
+        chatType: Int,
+        peerUin: Long,
+    ): android.app.PendingIntent? = runCatching {
+        val cl = hostClassLoader() ?: return@runCatching null
+        val splashClass = Class.forName(
+            "com.tencent.mobileqq.activity.SplashActivity",
+            false,
+            cl,
+        )
+        val intent = Intent(context, splashClass).apply {
+            if (chatId != null) {
+                putExtra(com.material3tim.data.source.NavigationRequests.EXTRA_CHAT_ID, chatId)
+            } else {
+                putExtra(com.material3tim.data.source.NavigationRequests.EXTRA_PUSH_CHAT_TYPE, chatType)
+                putExtra(com.material3tim.data.source.NavigationRequests.EXTRA_PUSH_UIN, peerUin)
+            }
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val request = (chatId ?: "mipush:${chatType}:$peerUin").hashCode()
+        val flags = android.app.PendingIntent.FLAG_UPDATE_CURRENT or
+            (if (android.os.Build.VERSION.SDK_INT >= 23) android.app.PendingIntent.FLAG_IMMUTABLE else 0)
+        android.app.PendingIntent.getActivity(context, request, intent, flags)
+    }.getOrNull()
 
     // ---------------------------------------------------------------------
     // 群管理（IKernelGroupService：踢人/禁言/管理员/群名片/群名/全员禁言/公告/退群/解散）

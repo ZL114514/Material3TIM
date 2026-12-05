@@ -33,8 +33,9 @@ internal object TimUiHook {
         hookActivityResult(module, classLoader)
         hookExternalJump(module, classLoader)
         hookAnnouncementResponse(module, classLoader)
-        ReplyReceiver.install(module, classLoader)
+        MiPushHook.install(module, classLoader)
         NativeNotifyHook.install(module, classLoader)
+        ReplyReceiver.install(module, classLoader)
         Log.i(TAG, "TIM lifecycle hooks installed")
     }
 
@@ -125,9 +126,7 @@ internal object TimUiHook {
             val activity = chain.thisObject as? Activity
             val intent = chain.args.firstOrNull() as? android.content.Intent
             if (activity?.javaClass?.name == MAIN_ACTIVITY) {
-                runCatching {
-                    com.material3tim.data.source.NavigationRequests.requestFromIntent(intent)
-                }
+                handleNavigationIntent(intent)
             }
             result
         }
@@ -278,11 +277,84 @@ internal object TimUiHook {
     private fun onActivityEvent(module: MainModule, activity: Activity) {
         if (activity.javaClass.name != MAIN_ACTIVITY) return
         if (activity.isFinishing) return
-        // 冷启动：从通知点进来时 launcher intent 带会话 id（热启动走 hookNewIntent）。
-        runCatching {
-            com.material3tim.data.source.NavigationRequests.requestFromIntent(activity.intent)
-        }
+        // 先挂 UI（TimBridge.install 在其中），再处理跳转：MiPush 的 uin→chatId
+        // 解析依赖 TimBridge 已初始化。
         UiHost.ensureHosted(module, activity)
+        // 息屏/后台期间暂缓的会话列表刷新，回前台补一次。
+        runCatching { TimBridge.onAppForeground() }
         runCatching { TimBridge.repostActiveNotifications() }
+        // 冷启动：从通知点进来时 launcher intent 带会话 id（热启动走 hookNewIntent）。
+        handleNavigationIntent(activity.intent)
     }
+
+    /**
+     * 统一处理外部跳转 intent：
+     * 1) 模块自己发的通知带 `m3tim_chat_id`，直接打开；
+     * 2) MiPush 离线推送只带 `chatType + uin`（见 [MiPushHook]）；
+     * 3) TIM 原生通知/离线推送点击会带 `uin + uintype + open_chatfragment`，也映射到模块聊天页。
+     * 后两种在后台解析 uid→chatId，避免阻塞 Activity 生命周期。
+     */
+    private fun handleNavigationIntent(intent: android.content.Intent?) {
+        intent ?: return
+        if (com.material3tim.data.source.NavigationRequests.requestFromIntent(intent)) return
+        if (intent.getBooleanExtra(EXTRA_NATIVE_CONSUMED, false)) return
+
+        var chatType = intent.getIntExtra(
+            com.material3tim.data.source.NavigationRequests.EXTRA_PUSH_CHAT_TYPE,
+            0,
+        )
+        var peerUin = intent.getLongExtra(
+            com.material3tim.data.source.NavigationRequests.EXTRA_PUSH_UIN,
+            0L,
+        )
+        var source = "mipush"
+        if (chatType <= 0 || peerUin <= 0L) {
+            val native = nativeChatPeer(intent)
+            if (native != null) {
+                chatType = native.first
+                peerUin = native.second
+                source = "tim-notify"
+                intent.putExtra(EXTRA_NATIVE_CONSUMED, true)
+            }
+        }
+        if (chatType <= 0 || peerUin <= 0L) return
+        intent.removeExtra(com.material3tim.data.source.NavigationRequests.EXTRA_PUSH_CHAT_TYPE)
+        intent.removeExtra(com.material3tim.data.source.NavigationRequests.EXTRA_PUSH_UIN)
+        Log.i(TAG, "mipush: resolve $source chat type=$chatType uin=$peerUin")
+        Thread({
+            // 首次允许阻塞加载最近会话；之后只轮询缓存，等首页刷新把会话补进来。
+            val deadline = android.os.SystemClock.uptimeMillis() + 10_000L
+            var chatId = TimBridge.chatIdForPushPeer(chatType, peerUin, allowLoad = true)
+            while (chatId == null && android.os.SystemClock.uptimeMillis() < deadline) {
+                runCatching { Thread.sleep(500L) }
+                chatId = TimBridge.chatIdForPushPeer(chatType, peerUin, allowLoad = false)
+            }
+            if (chatId != null) {
+                Log.i(TAG, "mipush: resolved $source type=$chatType uin=$peerUin -> $chatId")
+                com.material3tim.data.source.NavigationRequests.request(chatId)
+            } else {
+                Log.w(TAG, "mipush: resolve failed $source type=$chatType uin=$peerUin")
+            }
+        }, "m3tim-push-route").apply { isDaemon = true }.start()
+    }
+
+    /**
+     * TIM 原生通知/AIO 跳转用 legacy `uin + uintype`：
+     * 0/1 分别对应单聊/群聊；其它（讨论组、订阅号、设备会话）交回 TIM 原生。
+     */
+    private fun nativeChatPeer(intent: android.content.Intent): Pair<Int, Long>? {
+        val wantsChat = intent.getBooleanExtra("open_chatfragment", false) ||
+            intent.getBooleanExtra("fromThirdPush", false)
+        if (!wantsChat) return null
+        val uin = intent.getStringExtra("uin")?.trim().orEmpty()
+        if (uin.isBlank() || uin.startsWith("u_")) return null
+        val peerUin = uin.toLongOrNull() ?: return null
+        return when (intent.getIntExtra("uintype", -1)) {
+            0 -> 1 to peerUin
+            1 -> 2 to peerUin
+            else -> null
+        }
+    }
+
+    private const val EXTRA_NATIVE_CONSUMED = "m3tim_native_consumed"
 }
