@@ -50,5 +50,46 @@ internal object NativeNotifyHook {
             }
         }
         Log.i(TAG, "notify: native chat suppression hooked=$hooked")
+
+        // TIM 打开聊天页会 cancelAll，把气泡通知一起清掉（BubbleData NOTIF_CANCEL）。
+        // 系统真正认定为气泡的通知带 Notification.FLAG_BUBBLE，只保留这些；
+        // 用户关闭气泡/系统未接纳时没有该 flag，照常全部清理。
+        val cancelAll = clazz.declaredMethods.firstOrNull {
+            it.name == "cancelAll" && it.parameterCount == 0
+        }
+        if (cancelAll != null) {
+            runCatching {
+                module.hook(cancelAll).intercept { chain ->
+                    val manager = chain.thisObject as? NotificationManager
+                    val active = manager?.activeNotifications.orEmpty()
+                    val keep = active.filter {
+                        (it.notification.flags and Notification.FLAG_BUBBLE) != 0
+                    }
+                    if (manager == null || keep.isEmpty()) {
+                        chain.proceed()
+                    } else {
+                        active.filterNot {
+                            (it.notification.flags and Notification.FLAG_BUBBLE) != 0
+                        }.forEach { item ->
+                            runCatching {
+                                if (item.tag == null) {
+                                    manager.cancel(item.id)
+                                } else {
+                                    manager.cancel(item.tag, item.id)
+                                }
+                            }
+                        }
+                        Log.i(
+                            TAG,
+                            "notify: cancelAll keep bubbles=${keep.size} " +
+                                "canceled=${active.size - keep.size}",
+                        )
+                        null
+                    }
+                }
+            }.onFailure {
+                Log.w(TAG, "notify: hook cancelAll failed: ${it.message}")
+            }
+        }
     }
 }

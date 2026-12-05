@@ -484,8 +484,4 @@
     <string name="support_alipay_summary">使用支付宝扫码赞赏</string>
     <string name="support_wechat">微信</string>
     <string name="support_wechat_summary">使用微信扫码赞赏</string>
-    <string name="bubble_reply_hint">输入回复…</string>
-    <string name="bubble_send">发送</string>
-    <string name="bubble_open_tim">在 TIM 中打开</string>
-    <string name="bubble_quick_reply">快捷回复</string>
 </resources>

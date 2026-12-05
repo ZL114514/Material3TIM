@@ -21254,14 +21254,6 @@ internal object TimBridge {
         AppEnvironment.context.getSharedPreferences("settings", Context.MODE_PRIVATE)
     }.getOrNull()
 
-    /** 自定义常用语里的 `[表情]` → Unicode，仅用于通知候选显示；超级表情保留 token。 */
-    private fun renderQuickReplyText(raw: String): String {
-        if ('[' !in raw) return raw
-        return Regex("""\[([^\[\]]{1,12})\]""").replace(raw) { match ->
-            QqFaceEmoji.display(match.value)
-        }
-    }
-
     private fun quickReplyTexts(): List<String> {
         val raw = quickReplyPrefs()?.getString(QUICK_REPLY_TEXTS_KEY, null)
             ?: return DEFAULT_QUICK_REPLY_TEXTS
@@ -21435,8 +21427,17 @@ internal object TimBridge {
             )
             channel.description = "Material3Tim 新消息提醒"
             channel.enableVibration(true)
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                channel.setAllowBubbles(true)
+            }
             manager.createNotificationChannel(channel)
-            Log.i(TAG, "notify: channel created id=$NOTIFY_CHANNEL_ID")
+            val stored = manager.getNotificationChannel(NOTIFY_CHANNEL_ID)
+            Log.i(
+                TAG,
+                "notify: channel created id=$NOTIFY_CHANNEL_ID " +
+                    "canBubble=${stored?.canBubble()} " +
+                    "bubblePref=${if (android.os.Build.VERSION.SDK_INT >= 30) manager.bubblePreference else -1}",
+            )
         }.onFailure { Log.w(TAG, "notify: create channel failed: ${it.javaClass.simpleName} ${it.message}") }
     }
 
@@ -21753,20 +21754,67 @@ internal object TimBridge {
         )
     }
 
-    private fun notificationPendingIntent(context: Context, chatId: String): android.app.PendingIntent? = runCatching {
+    private fun splashChatIntent(
+        context: Context,
+        chatId: String,
+        forBubble: Boolean = false,
+    ): Intent? = runCatching {
         val cl = hostClassLoader() ?: return@runCatching null
         val splashClass = Class.forName(
             "com.tencent.mobileqq.activity.SplashActivity", false, cl,
         )
-        val intent = Intent(context, splashClass).apply {
+        Intent(context, splashClass).apply {
             putExtra(com.material3tim.data.source.NavigationRequests.EXTRA_CHAT_ID, chatId)
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                Intent.FLAG_ACTIVITY_CLEAR_TOP
+            // 气泡由 SystemUI 的 TaskView 补 NEW_DOCUMENT|MULTIPLE_TASK，
+            // 这里不能再带 SINGLE_TOP/CLEAR_TOP，否则会和气泡独立 Task 语义冲突。
+            flags = if (forBubble) {
+                Intent.FLAG_ACTIVITY_NEW_TASK
+            } else {
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
         }
+    }.getOrNull()
+
+    /** 普通通知入口：点击进 TIM 聊天页。 */
+    private fun notificationPendingIntent(
+        context: Context,
+        chatId: String,
+    ): android.app.PendingIntent? = runCatching {
+        val intent = splashChatIntent(context, chatId) ?: return@runCatching null
         val flags = android.app.PendingIntent.FLAG_UPDATE_CURRENT or
-            (if (android.os.Build.VERSION.SDK_INT >= 23) android.app.PendingIntent.FLAG_IMMUTABLE else 0)
+            (if (android.os.Build.VERSION.SDK_INT >= 23) {
+                android.app.PendingIntent.FLAG_IMMUTABLE
+            } else {
+                0
+            })
         android.app.PendingIntent.getActivity(context, chatId.hashCode(), intent, flags)
+    }.getOrNull()
+
+    /**
+     * 气泡入口。必须和通知 contentIntent 用不同的 requestCode：
+     * 共用同一个 PendingIntent 时，展开气泡会被当成点击通知，autoCancel 立刻把通知和气泡一起删掉。
+     * BubbleMetadata 要求 PendingIntent 必须 mutable。
+     */
+    private fun bubbleSplashPendingIntent(
+        context: Context,
+        chatId: String,
+    ): android.app.PendingIntent? = runCatching {
+        val intent = splashChatIntent(context, chatId, forBubble = true)
+            ?: return@runCatching null
+        val flags = android.app.PendingIntent.FLAG_UPDATE_CURRENT or
+            (if (android.os.Build.VERSION.SDK_INT >= 31) {
+                android.app.PendingIntent.FLAG_MUTABLE
+            } else {
+                0
+            })
+        android.app.PendingIntent.getActivity(
+            context,
+            chatId.hashCode() xor 0x42554242,
+            intent,
+            flags,
+        )
     }.getOrNull()
 
     /** MessagingStyle：每条通知保留最近 5 条消息，显示头像/发送者/正文。 */
@@ -21989,99 +22037,12 @@ internal object TimBridge {
         Log.w(TAG, "notify: conversation shortcut failed: ${it.javaClass.simpleName} ${it.message}")
     }.getOrNull()
 
-    // 气泡：TIM 生成一次性 token，模块 BubbleActivity 发消息时带回来校验
-    private val bubbleTokens = ConcurrentHashMap<String, Long>()
-
-    internal fun issueBubbleToken(): String {
-        val now = android.os.SystemClock.uptimeMillis()
-        if (bubbleTokens.size > 32) {
-            bubbleTokens.entries.removeAll { now - it.value > 30 * 60_000L }
-        }
-        val token = java.util.UUID.randomUUID().toString()
-        bubbleTokens[token] = now
-        return token
-    }
-
-    internal fun validateBubbleToken(token: String?): Boolean {
-        if (token.isNullOrBlank()) return false
-        val at = bubbleTokens[token] ?: return false
-        return android.os.SystemClock.uptimeMillis() - at <= 30 * 60_000L
-    }
-
-    /**
-     * 真正的悬浮气泡：指向模块 App 的 BubbleActivity（TIM 的 SplashActivity 不适合气泡窗口）。
-     * 初始消息/快捷语/表情通过 Intent extra 传入；回复走 BubbleBridge 广播回 TIM。
-     */
-    private fun conversationBubble(
+    /** 气泡图标/高度。 */
+    private fun buildBubbleMetadata(
         context: Context,
         chatId: String,
-        info: NotifyChatInfo,
-        lines: List<NotifyLine>,
+        pending: android.app.PendingIntent,
     ): android.app.Notification.BubbleMetadata? = runCatching {
-        if (android.os.Build.VERSION.SDK_INT < 30) return@runCatching null
-        val modulePackage = MainModule.instance?.moduleApplicationInfo?.packageName
-            ?: return@runCatching null
-        val intent = Intent().apply {
-            setClassName(modulePackage, "com.material3tim.ui.BubbleActivity")
-            putExtra("m3tim_bubble_chat_id", chatId)
-            putExtra("m3tim_bubble_chat_name", info.name)
-            putExtra("m3tim_bubble_is_group", info.isGroup)
-            putExtra("m3tim_bubble_token", issueBubbleToken())
-            val messages = org.json.JSONArray()
-            lines.takeLast(5).forEach { line ->
-                messages.put(
-                    org.json.JSONObject()
-                        .put("sender", line.sender)
-                        .put("text", line.text)
-                        .put("me", line.isMe)
-                        .put("at", line.at),
-                )
-            }
-            putExtra("m3tim_bubble_messages", messages.toString())
-            val quickTexts = quickReplyTexts()
-            putExtra("m3tim_bubble_quick_texts", org.json.JSONArray(quickTexts).toString())
-            putExtra(
-                "m3tim_bubble_quick_text_labels",
-                org.json.JSONArray(quickTexts.map { renderQuickReplyText(it) }).toString(),
-            )
-            val faces = quickReplyFaces()
-            putExtra(
-                "m3tim_bubble_quick_faces",
-                org.json.JSONArray(faces).toString(),
-            )
-            putExtra(
-                "m3tim_bubble_quick_face_labels",
-                org.json.JSONArray(faces.map { qqFaceDisplay(it) }).toString(),
-            )
-            // 模块 App 读不到 TIM 私有目录，直接把表情 PNG base64 带过去（最多 4 个）。
-            val faceImages = org.json.JSONArray()
-            faces.take(4).forEach { name ->
-                val path = quickFaceImagePath(name)
-                val encoded = runCatching {
-                    val bytes = java.io.File(path ?: return@runCatching "").readBytes()
-                    if (bytes.isEmpty()) "" else android.util.Base64.encodeToString(
-                        bytes,
-                        android.util.Base64.NO_WRAP,
-                    )
-                }.getOrDefault("")
-                faceImages.put(encoded)
-            }
-            putExtra("m3tim_bubble_quick_face_images", faceImages.toString())
-            Log.i(
-                TAG,
-                "bubble: quick faces=${faces.size} " +
-                    "images=${(0 until faceImages.length()).count { faceImages.optString(it).isNotBlank() }} " +
-                    "texts=${quickReplyTexts().size}",
-            )
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val mutable = android.app.PendingIntent.FLAG_MUTABLE
-        val pending = android.app.PendingIntent.getActivity(
-            context,
-            chatId.hashCode() xor 0x42554242,
-            intent,
-            android.app.PendingIntent.FLAG_UPDATE_CURRENT or mutable,
-        )
         val avatar = chatAvatarBitmap(chatId)
         val icon = if (avatar != null) {
             android.graphics.drawable.Icon.createWithBitmap(avatar)
@@ -22092,7 +22053,7 @@ internal object TimBridge {
             .setDesiredHeight(760)
             .build()
     }.onFailure {
-        Log.w(TAG, "notify: bubble failed: ${it.javaClass.simpleName} ${it.message}")
+        Log.w(TAG, "notify: bubble metadata failed: ${it.javaClass.simpleName} ${it.message}")
     }.getOrNull()
 
     /**
@@ -22148,32 +22109,6 @@ internal object TimBridge {
             runCatching { maybePostMessageNotification(chatId, record) }
         }
     }
-
-    /** 气泡 Activity 查询会话数据：返回 {name,isGroup,messages:[...]} JSON。 */
-    internal fun buildBubbleChatJson(chatId: String): String? = runCatching {
-        if (!isHost) return@runCatching null
-        val info = loadChatInfoFast(chatId) ?: loadChatInfo(chatId)
-        val messages = loadMessages(chatId, 40).orEmpty()
-        val arr = org.json.JSONArray()
-        messages.forEach { message ->
-            arr.put(
-                org.json.JSONObject()
-                    .put("id", message.id)
-                    .put("sender", message.senderName)
-                    .put("seed", message.senderSeed)
-                    .put("me", message.isMe)
-                    .put("type", message.type.name)
-                    .put("content", message.content)
-                    .put("time", message.timeLabel)
-                    .put("ts", message.timestampMs),
-            )
-        }
-        org.json.JSONObject()
-            .put("name", info?.chat?.name ?: "")
-            .put("isGroup", info?.chat?.isGroup == true)
-            .put("messages", arr)
-            .toString()
-    }.getOrNull()
 
     /** 通知快捷回复 action（RemoteInput → ReplyReceiver 广播）。 */
     private fun replyAction(
@@ -22402,16 +22337,47 @@ internal object TimBridge {
             .setNumber(count)
             .setWhen(nowMs)
             .setShowWhen(true)
-            .setAutoCancel(true)
             .setOnlyAlertOnce(false)
             .setCategory(android.app.Notification.CATEGORY_MESSAGE)
         // 不调用 setGroup：每个会话 id 独立，系统自动分组会额外生成一条 summary 通知。
-        notificationPendingIntent(context, chatId)?.let { builder.setContentIntent(it) }
+        notificationPendingIntent(context, chatId)?.let {
+            builder.setContentIntent(it)
+        }
         ensureConversationUi(context, chatId, info)?.let { builder.setShortcutId(it) }
         val lines = appendNotifyLine(chatId, preview, nowMs)
-        if (android.os.Build.VERSION.SDK_INT >= 30) {
-            conversationBubble(context, chatId, info, lines)?.let { builder.setBubbleMetadata(it) }
+        // 系统/渠道允许气泡时才挂 BubbleMetadata；关闭气泡后普通通知仍要能点击自动消失。
+        val notifyChannel = if (android.os.Build.VERSION.SDK_INT >= 26) {
+            manager.getNotificationChannel(NOTIFY_CHANNEL_ID)
+        } else {
+            null
         }
+        val appBubblePreference = if (android.os.Build.VERSION.SDK_INT >= 30) {
+            manager.bubblePreference
+        } else {
+            android.app.NotificationManager.BUBBLE_PREFERENCE_NONE
+        }
+        // 系统会在通知发布时解析会话 channel（可能不是这里的 m3tim_messages），
+        // 所以只按应用级偏好判断；真正是否成气泡由 BubbleExtractor 决定。
+        val bubblesAllowed =
+            appBubblePreference != android.app.NotificationManager.BUBBLE_PREFERENCE_NONE
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            Log.i(
+                TAG,
+                "notify: bubble pref=$appBubblePreference canBubble=${notifyChannel?.canBubble()} " +
+                    "allowed=$bubblesAllowed",
+            )
+        }
+        var bubbleAttached = false
+        if (bubblesAllowed) {
+            bubbleSplashPendingIntent(context, chatId)?.let { pending ->
+                buildBubbleMetadata(context, chatId, pending)?.let { meta ->
+                    builder.setBubbleMetadata(meta)
+                    bubbleAttached = true
+                }
+            }
+        }
+        // 气泡通知不能 autoCancel：点通知/展开气泡会立刻把通知和气泡一起删掉。
+        builder.setAutoCancel(!bubbleAttached)
         buildMessagingStyle(context, chatId, info, lines)?.let { builder.setStyle(it) }
         replyAction(context, chatId)?.let { builder.addAction(it) }
         val notification = builder.build()
