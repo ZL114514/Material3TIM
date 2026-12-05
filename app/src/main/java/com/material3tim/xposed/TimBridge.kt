@@ -21924,6 +21924,112 @@ internal object TimBridge {
         Log.w(TAG, "notify: conversation shortcut failed: ${it.javaClass.simpleName} ${it.message}")
     }.getOrNull()
 
+    // 气泡：TIM 生成一次性 token，模块 BubbleActivity 发消息时带回来校验
+    private val bubbleTokens = ConcurrentHashMap<String, Long>()
+
+    internal fun issueBubbleToken(): String {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (bubbleTokens.size > 32) {
+            bubbleTokens.entries.removeAll { now - it.value > 30 * 60_000L }
+        }
+        val token = java.util.UUID.randomUUID().toString()
+        bubbleTokens[token] = now
+        return token
+    }
+
+    internal fun validateBubbleToken(token: String?): Boolean {
+        if (token.isNullOrBlank()) return false
+        val at = bubbleTokens[token] ?: return false
+        return android.os.SystemClock.uptimeMillis() - at <= 30 * 60_000L
+    }
+
+    /**
+     * 真正的悬浮气泡：指向模块 App 的 BubbleActivity（TIM 的 SplashActivity 不适合气泡窗口）。
+     * 初始消息/快捷语/表情通过 Intent extra 传入；回复走 BubbleBridge 广播回 TIM。
+     */
+    private fun conversationBubble(
+        context: Context,
+        chatId: String,
+        info: NotifyChatInfo,
+        lines: List<NotifyLine>,
+    ): android.app.Notification.BubbleMetadata? = runCatching {
+        if (android.os.Build.VERSION.SDK_INT < 30) return@runCatching null
+        val modulePackage = MainModule.instance?.moduleApplicationInfo?.packageName
+            ?: return@runCatching null
+        val intent = Intent().apply {
+            setClassName(modulePackage, "com.material3tim.ui.BubbleActivity")
+            putExtra("m3tim_bubble_chat_id", chatId)
+            putExtra("m3tim_bubble_chat_name", info.name)
+            putExtra("m3tim_bubble_is_group", info.isGroup)
+            putExtra("m3tim_bubble_token", issueBubbleToken())
+            val messages = org.json.JSONArray()
+            lines.takeLast(5).forEach { line ->
+                messages.put(
+                    org.json.JSONObject()
+                        .put("sender", line.sender)
+                        .put("text", line.text)
+                        .put("me", line.isMe)
+                        .put("at", line.at),
+                )
+            }
+            putExtra("m3tim_bubble_messages", messages.toString())
+            val quickTexts = quickReplyTexts()
+            putExtra("m3tim_bubble_quick_texts", org.json.JSONArray(quickTexts).toString())
+            putExtra(
+                "m3tim_bubble_quick_text_labels",
+                org.json.JSONArray(quickTexts.map { renderQuickReplyText(it) }).toString(),
+            )
+            val faces = quickReplyFaces()
+            putExtra(
+                "m3tim_bubble_quick_faces",
+                org.json.JSONArray(faces).toString(),
+            )
+            putExtra(
+                "m3tim_bubble_quick_face_labels",
+                org.json.JSONArray(faces.map { qqFaceDisplay(it) }).toString(),
+            )
+            // 模块 App 读不到 TIM 私有目录，直接把表情 PNG base64 带过去（最多 4 个）。
+            val faceImages = org.json.JSONArray()
+            faces.take(4).forEach { name ->
+                val path = quickFaceImagePath(name)
+                val encoded = runCatching {
+                    val bytes = java.io.File(path ?: return@runCatching "").readBytes()
+                    if (bytes.isEmpty()) "" else android.util.Base64.encodeToString(
+                        bytes,
+                        android.util.Base64.NO_WRAP,
+                    )
+                }.getOrDefault("")
+                faceImages.put(encoded)
+            }
+            putExtra("m3tim_bubble_quick_face_images", faceImages.toString())
+            Log.i(
+                TAG,
+                "bubble: quick faces=${faces.size} " +
+                    "images=${(0 until faceImages.length()).count { faceImages.optString(it).isNotBlank() }} " +
+                    "texts=${quickReplyTexts().size}",
+            )
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val mutable = android.app.PendingIntent.FLAG_MUTABLE
+        val pending = android.app.PendingIntent.getActivity(
+            context,
+            chatId.hashCode() xor 0x42554242,
+            intent,
+            android.app.PendingIntent.FLAG_UPDATE_CURRENT or mutable,
+        )
+        val avatar = chatAvatarBitmap(chatId)
+        val icon = if (avatar != null) {
+            android.graphics.drawable.Icon.createWithBitmap(avatar)
+        } else {
+            android.graphics.drawable.Icon.createWithResource(context, timNotificationIconRes())
+        }
+        android.app.Notification.BubbleMetadata.Builder(pending, icon)
+            .setDesiredHeight(760)
+            .build()
+    }.onFailure {
+        Log.w(TAG, "notify: bubble failed: ${it.javaClass.simpleName} ${it.message}")
+    }.getOrNull()
+
     /**
      * 快捷回复发送成功后，把「我」的这条消息追加进 MessagingStyle 并重建通知，
      * 而不是直接 cancel 掉通知。
@@ -21977,6 +22083,32 @@ internal object TimBridge {
             runCatching { maybePostMessageNotification(chatId, record) }
         }
     }
+
+    /** 气泡 Activity 查询会话数据：返回 {name,isGroup,messages:[...]} JSON。 */
+    internal fun buildBubbleChatJson(chatId: String): String? = runCatching {
+        if (!isHost) return@runCatching null
+        val info = loadChatInfoFast(chatId) ?: loadChatInfo(chatId)
+        val messages = loadMessages(chatId, 40).orEmpty()
+        val arr = org.json.JSONArray()
+        messages.forEach { message ->
+            arr.put(
+                org.json.JSONObject()
+                    .put("id", message.id)
+                    .put("sender", message.senderName)
+                    .put("seed", message.senderSeed)
+                    .put("me", message.isMe)
+                    .put("type", message.type.name)
+                    .put("content", message.content)
+                    .put("time", message.timeLabel)
+                    .put("ts", message.timestampMs),
+            )
+        }
+        org.json.JSONObject()
+            .put("name", info?.chat?.name ?: "")
+            .put("isGroup", info?.chat?.isGroup == true)
+            .put("messages", arr)
+            .toString()
+    }.getOrNull()
 
     /** 通知快捷回复 action（RemoteInput → ReplyReceiver 广播）。 */
     private fun replyAction(
@@ -22212,6 +22344,9 @@ internal object TimBridge {
         notificationPendingIntent(context, chatId)?.let { builder.setContentIntent(it) }
         ensureConversationUi(context, chatId, info)?.let { builder.setShortcutId(it) }
         val lines = appendNotifyLine(chatId, preview, nowMs)
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            conversationBubble(context, chatId, info, lines)?.let { builder.setBubbleMetadata(it) }
+        }
         buildMessagingStyle(context, chatId, info, lines)?.let { builder.setStyle(it) }
         replyAction(context, chatId)?.let { builder.addAction(it) }
         val notification = builder.build()

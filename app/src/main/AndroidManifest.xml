@@ -37,6 +37,17 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- 通知悬浮气泡：由 TIM 进程的 PendingIntent 拉起，token 校验在 TIM 侧 -->
+        <activity
+            android:name=".ui.BubbleActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:resizeableActivity="true"
+            android:taskAffinity="com.material3tim.bubble"
+            android:theme="@style/Theme.M3Tim.Bubble"
+            android:windowSoftInputMode="adjustResize" />
     </application>
 
     <!-- 为后续接管 TIM 界面预留的可见性声明 -->
