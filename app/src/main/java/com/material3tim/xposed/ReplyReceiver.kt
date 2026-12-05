@@ -129,6 +129,9 @@ internal object ReplyReceiver {
                 else -> TimBridge.sendTextMessage(chatId, clean)
             }
             Log.i(TAG, "reply: send chat=$chatId ok=$ok")
+            if (ok) {
+                runCatching { TimBridge.onQuickReplySent(chatId, text) }
+            }
         }, "m3tim-reply").apply { isDaemon = true }.start()
     }
 }

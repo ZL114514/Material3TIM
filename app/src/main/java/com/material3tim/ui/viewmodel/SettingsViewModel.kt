@@ -86,6 +86,8 @@ class SettingsViewModel(
             "Material3Tim",
             "settings: saveQuickReply texts=${clean.take(80)} faces=${faceIds.size}",
         )
+        // 保存后立刻重建通知里的快捷回复 choice，不用等新消息。
+        runCatching { com.material3tim.xposed.TimBridge.repostActiveNotifications(force = true) }
         if (faceIds.isNotEmpty()) {
             runCatching {
                 val prefs = com.material3tim.appContext()

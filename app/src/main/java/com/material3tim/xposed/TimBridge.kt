@@ -568,14 +568,50 @@ internal object TimBridge {
     private val loggedTimCachedImages = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
 
     /** 聊天记录里的图片拿不到本地路径时，直接用 originImageUrl 下载缩略图。 */
-    private fun requestImageUrlDownload(msgId: Long, elementId: Long, url: String) {
+    private val urlImageReadyCallbacks =
+        ConcurrentHashMap<String, MutableList<(String) -> Unit>>()
+
+    /** TIM PicElement.originImageUrl 可能是 `/download?...` 相对路径，需要补 QQ 图片 CDN 域名。 */
+    private fun absoluteImageUrl(raw: String?): String? {
+        raw ?: return null
+        if (raw.startsWith("http://", ignoreCase = true) ||
+            raw.startsWith("https://", ignoreCase = true)
+        ) {
+            return raw
+        }
+        if (raw.startsWith("/")) {
+            return "https://multimedia.nt.qq.com.cn$raw"
+        }
+        return null
+    }
+
+    private fun requestImageUrlDownload(
+        msgId: Long,
+        elementId: Long,
+        url: String,
+        onReady: ((String) -> Unit)? = null,
+    ) {
         val key = "$msgId:$elementId"
-        if (!urlImageDownloadStarted.add(key)) return
+        val existing = pendingRichMediaPaths[key]
+        if (existing != null) {
+            onReady?.invoke(existing)
+            return
+        }
+        if (!urlImageDownloadStarted.add(key)) {
+            // 下载进行中：登记回调，完成时统一通知（通知里的图片要回填）。
+            if (onReady != null) {
+                synchronized(urlImageReadyCallbacks) {
+                    urlImageReadyCallbacks.getOrPut(key) { ArrayList() }.add(onReady)
+                }
+            }
+            return
+        }
         val context = appContext() ?: return
         val target = java.io.File(cacheDirForImages(context), "$key.${extForUrl(url)}")
             .apply { parentFile?.mkdirs() }
         if (target.isFile && target.length() > 0L) {
             pendingRichMediaPaths[key] = target.absolutePath
+            onReady?.invoke(target.absolutePath)
             return
         }
         Log.i(TAG, "download image url: $key ${url.take(80)}")
@@ -597,6 +633,13 @@ internal object TimBridge {
                 if (target.length() > 0L) {
                     pendingRichMediaPaths[key] = target.absolutePath
                     Log.i(TAG, "image url downloaded: $key -> ${target.length()}B")
+                    onReady?.invoke(target.absolutePath)
+                    val callbacks = synchronized(urlImageReadyCallbacks) {
+                        urlImageReadyCallbacks.remove(key)
+                    }
+                    callbacks?.forEach { callback ->
+                        runCatching { callback(target.absolutePath) }
+                    }
                 }
             }.onFailure { Log.w(TAG, "image url download failed: $key ${it.javaClass.simpleName} ${it.message}") }
         }.start()
@@ -764,6 +807,21 @@ internal object TimBridge {
     fun install() {
         isHost = true
     }
+
+    /** 模块 UI/内核监听是否已安装（后台被 MSF 拉起的进程可能还没装）。 */
+    internal fun isInstalled(): Boolean = isHost
+
+    @Volatile
+    private var lastModuleNotifyAt = 0L
+
+    /**
+     * 是否拦截 TIM 原生聊天通知：只在模块自己刚刚成功发过通知的窗口内拦截，
+     * 模块通知失败/未初始化时保留原生兜底，避免“一条通知都没有”。
+     */
+    internal fun shouldSuppressNativeChatNotify(): Boolean =
+        isHost &&
+            !UiHost.isNativeUiMode() &&
+            android.os.SystemClock.uptimeMillis() - lastModuleNotifyAt < 20_000L
 
     private fun hostClassLoader(): ClassLoader? = MainModule.hostClassLoader
 
@@ -2769,6 +2827,20 @@ internal object TimBridge {
         return true
     }
 
+    @Volatile
+    private var repostedOnce = false
+
+    /** 重新发布当前内存里记录的会话通知（用于映射/样式更新后立即刷新旧通知）。 */
+    internal fun repostActiveNotifications(force: Boolean = false) {
+        if (!force && repostedOnce) return
+        repostedOnce = true
+        lastNotifyRecord.entries.take(8).forEach { (chatId, record) ->
+            notifyExecutor.execute {
+                runCatching { maybePostMessageNotification(chatId, record) }
+            }
+        }
+    }
+
     /**
      * 合并去抖后，在后台单线程刷新会话列表（ChatViewModel 订阅 LiveChats.liveFlow）。
      * trailing debounce：刷新期间的新事件不会立即再排，而是等本轮结束再完整等一个 debounce。
@@ -2854,6 +2926,14 @@ internal object TimBridge {
             1 -> downloadedImageOrig[msgId] = path
             else -> if (!downloadedImageThumbs.containsKey(msgId)) {
                 downloadedImageOrig.putIfAbsent(msgId, path)
+            }
+        }
+        // 通知里等这张图：下载完成立刻重建通知（imagePath/大图会补上）。
+        val chatId = notifyMsgIdToChat[msgId]
+        val record = chatId?.let { lastNotifyRecord[it] }
+        if (chatId != null && record != null) {
+            notifyExecutor.execute {
+                runCatching { maybePostMessageNotification(chatId, record) }
             }
         }
     }
@@ -8939,6 +9019,7 @@ internal object TimBridge {
     /** 发送 QQ 系统小黄脸：普通 FaceElement（faceType 1/2、faceIndex=serverId、faceText=描述）。阻塞。 */
     fun sendSystemFace(chatId: String, serverId: Int, desc: String): Boolean {
         if (!isHost || chatId.isBlank() || serverId <= 0) return false
+        rememberQuickReplyFace(desc, serverId)
         if (!ensureServices()) return false
         val cl = hostClassLoader() ?: return false
         return runCatching {
@@ -9521,8 +9602,9 @@ internal object TimBridge {
         // 优先找 TIM 自己缓存的清晰版本（原图/720），避免气泡一直用 198 小缩略图。
         val timCachedPath = runCatching { timCachedImagePath(element) }.getOrNull()
         if (sourcePath == null && thumbPath == null) {
-            val remoteUrl = (pic?.let { invokeGetter(it, "getOriginImageUrl") } as? String)
-                ?.takeIf { it.startsWith("http", ignoreCase = true) }
+            val remoteUrl = absoluteImageUrl(
+                pic?.let { invokeGetter(it, "getOriginImageUrl") } as? String,
+            )
             Log.i(
                 TAG,
                 "pic missing: msg=$msgId elem=$elementId " +
@@ -20947,7 +21029,32 @@ internal object TimBridge {
 
     private const val NOTIFY_CHANNEL_ID = "m3tim_messages"
 
-    private data class NotifyChatInfo(val name: String, val at: Long)
+    /** TIM 原生聊天通知 channel（模块接管后由 m3tim_messages 替代）。 */
+    private val NATIVE_CHAT_CHANNELS = setOf(
+        "CHANNEL_ID_SHOW_BADGE",
+        "CHANNEL_ID_HIDE_BADGE",
+    )
+
+    /**
+     * 模块已经发了自己的聊天通知后，清掉 TIM 原生的聊天通知，避免同一条消息出现两个通知。
+     * 只清聊天 channel，不碰通话/系统/下载等通知。
+     */
+    private fun cancelNativeChatNotifications(
+        manager: android.app.NotificationManager,
+        packageName: String,
+    ) {
+        runCatching {
+            manager.activeNotifications.orEmpty().forEach { item ->
+                if (item.packageName != packageName) return@forEach
+                val channel = item.notification.channelId ?: return@forEach
+                if (channel !in NATIVE_CHAT_CHANNELS) return@forEach
+                manager.cancel(item.tag, item.id)
+                Log.i(TAG, "notify: cancel native chat id=${item.id} channel=$channel")
+            }
+        }
+    }
+
+    private data class NotifyChatInfo(val name: String, val isGroup: Boolean, val at: Long)
 
     /** 通知免打扰判定缓存（已知值才缓存；未知不缓存，下条消息重试）。 */
     private data class CachedNotifyMute(val muted: Boolean, val at: Long)
@@ -20965,6 +21072,64 @@ internal object TimBridge {
 
     /** 已发过通知的 msgId 去重（限长，避免内存增长）。 */
     private val notifiedMsgIds = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
+
+    /** MessagingStyle 会话内的最近消息（按 chatId 保留 5 条，仅内存）。 */
+    private data class NotifyLine(
+        val sender: String,
+        val senderUid: String,
+        val senderUin: Long,
+        val text: String,
+        val at: Long,
+        val isMe: Boolean,
+        val imagePath: String? = null,
+        val msgId: Long = 0L,
+    )
+
+    private val notifyLines = ConcurrentHashMap<String, MutableList<NotifyLine>>()
+    private val notifyPersonIcons = ConcurrentHashMap<String, android.graphics.drawable.Icon>()
+    private val notifiedPicDebug = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
+    private val nativeImageByTitle = ConcurrentHashMap<String, android.graphics.Bitmap>()
+    private val lastNotifyRecord = ConcurrentHashMap<String, Any>()
+    private val notifyMsgIdToChat = ConcurrentHashMap<Long, String>()
+
+    /**
+     * TIM 原生聊天通知已经带了图片 largeIcon：缓存 bitmap，并用它重建模块通知。
+     * 原生通知随后可能被 NativeNotifyHook 拦截，所以必须在拦截前抓图。
+     */
+    internal fun onNativeChatNotification(notification: android.app.Notification) {
+        val title = notification.extras
+            ?.getCharSequence(android.app.Notification.EXTRA_TITLE)
+            ?.toString()
+            ?.takeIf { it.isNotBlank() }
+            ?: return
+        val icon = notification.getLargeIcon() ?: return
+        val context = notifyContext() ?: return
+        val bitmap = runCatching {
+            val drawable = icon.loadDrawable(context) ?: return@runCatching null
+            val size = 256
+            val bmp = android.graphics.Bitmap.createBitmap(
+                size,
+                size,
+                android.graphics.Bitmap.Config.ARGB_8888,
+            )
+            android.graphics.Canvas(bmp).also { canvas ->
+                drawable.setBounds(0, 0, size, size)
+                drawable.draw(canvas)
+            }
+            bmp
+        }.getOrNull() ?: return
+        nativeImageByTitle[title] = bitmap
+        Log.i(TAG, "notify: capture native image title=${title.take(20)}")
+        val targets = notifyChatInfoCache.entries
+            .filter { it.value.name == title }
+            .map { it.key }
+        targets.forEach { chatId ->
+            val record = lastNotifyRecord[chatId] ?: return@forEach
+            notifyExecutor.execute {
+                runCatching { maybePostMessageNotification(chatId, record) }
+            }
+        }
+    }
 
     // 快捷回复：自定义常用语 + 最近收到的 QQ 小黄脸
     private const val QUICK_REPLY_TEXTS_KEY = "quick_reply_texts"
@@ -21130,6 +21295,16 @@ internal object TimBridge {
         }.toMap()
     }
 
+    /** PicElement 的本地可读缩略图/原图路径（通知附件用）。 */
+    private fun picNotificationPath(pic: Any?): String? {
+        pic ?: return null
+        val source = (invokeGetter(pic, "getSourcePath") as? String)?.takeIf { it.isNotBlank() }
+        if (source != null) return source
+        val thumbs = invokeGetter(pic, "getThumbPath") as? Map<*, *>
+        return thumbs?.values?.firstOrNull { value ->
+            (value as? String)?.isNotBlank() == true
+        } as? String
+    }
 
     private val notifyExecutor =
         java.util.concurrent.Executors.newSingleThreadExecutor { r ->
@@ -21138,6 +21313,7 @@ internal object TimBridge {
 
     private val notifyChannelCreated = java.util.concurrent.atomic.AtomicBoolean(false)
     private val notifyPermissionLogged = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val notifyPreviewLoggedAt = java.util.concurrent.atomic.AtomicLong(0L)
 
     /** 通知用的 Context：模块 Context 优先，TIM Application/ActivityThread 兜底（后台时模块 Context 可能还在）。 */
     private fun notifyContext(): Context? =
@@ -21150,6 +21326,36 @@ internal object TimBridge {
                     .getMethod("currentApplication")
                     .invoke(null) as? Context
             }.getOrNull()
+
+    /** 通知小图标直接用 TIM 自己的 drawable（通知本身挂在 TIM 包名下，资源 ID 可直接解析）。 */
+    @Volatile
+    private var notifySmallIconRes: Int = 0
+
+    private fun timNotificationIconRes(): Int {
+        notifySmallIconRes.takeIf { it != 0 }?.let { return it }
+        return runCatching {
+            val res = timApplicationContext()?.resources
+                ?: AppEnvironment.context
+                    .createPackageContext("com.tencent.tim", 0)
+                    .resources
+            // TIM 自带的通知图标（QUI 通知铃铛）；名字可能随版本调整，按优先级找。
+            val names = listOf(
+                "qui_notify",
+                "notification_icon",
+                "qq_notification_icon",
+                "icon_recent_lbs_hello_notify_small",
+            )
+            val id = names.firstNotNullOfOrNull { name ->
+                res.getIdentifier(name, "drawable", "com.tencent.tim").takeIf { it != 0 }
+            } ?: android.R.drawable.stat_notify_chat
+            notifySmallIconRes = id
+            id
+        }.getOrDefault(android.R.drawable.stat_notify_chat)
+    }
+
+    private fun applySmallIcon(builder: android.app.Notification.Builder) {
+        builder.setSmallIcon(timNotificationIconRes())
+    }
 
     private fun ensureNotifyChannel(context: Context) {
         if (android.os.Build.VERSION.SDK_INT < 26) return
@@ -21179,6 +21385,7 @@ internal object TimBridge {
             name = cachedChat?.name?.takeIf { it.isNotBlank() }
                 ?: meta?.name?.takeIf { it.isNotBlank() }
                 ?: "新消息",
+            isGroup = meta?.isGroup == true || chatId.startsWith("tim_2_"),
             at = now,
         )
         notifyChatInfoCache[chatId] = info
@@ -21316,10 +21523,21 @@ internal object TimBridge {
     }
 
     /** 轻量解析 MsgRecord 的发送者与内容摘要（不调 mapMsgRecord，避免 push 线程做重活）。 */
-    private data class NotifyPreview(val isMe: Boolean, val sender: String, val summary: String)
+    private data class NotifyPreview(
+        val isMe: Boolean,
+        val sender: String,
+        val senderUid: String,
+        val senderUin: Long,
+        val summary: String,
+        val imagePath: String? = null,
+        val hasImage: Boolean = false,
+        val isFace: Boolean = false,
+        val msgId: Long = 0L,
+    )
 
     private fun notifyPreview(record: Any?): NotifyPreview? {
         record ?: return null
+        val msgId = (invokeGetter(record, "getMsgId") as? Number)?.toLong() ?: 0L
         val senderUid = invokeGetter(record, "getSenderUid") as? String ?: ""
         val senderUin = (invokeGetter(record, "getSenderUin") as? Number)?.toLong() ?: 0L
         val isMe = (myUid != null && senderUid == myUid) ||
@@ -21333,23 +21551,109 @@ internal object TimBridge {
         @Suppress("UNCHECKED_CAST")
         val elements = invokeGetter(record, "getElements") as? List<*> ?: emptyList<Any?>()
         var summary = ""
+        var imagePath: String? = null
+        var hasImage = false
+        var isFace = false
         for (element in elements) {
             element ?: continue
             val type = (invokeGetter(element, "getElementType") as? Number)?.toInt() ?: 0
+            if (type == ELEMENT_TYPE_PIC) {
+                hasImage = true
+                val pic = invokeGetter(element, "getPicElement")
+                // 复用聊天页的图片解析：包含 TIM 缓存/缩略图/已下载原图，通知里才拿得到图。
+                imagePath = runCatching { resolvePicPart(element, msgId).imagePath }.getOrNull()
+                    ?: picNotificationPath(pic)
+                if (imagePath == null && notifiedPicDebug.add(msgId)) {
+                    val thumbs = pic?.let { invokeGetter(it, "getThumbPath") } as? Map<*, *>
+                    Log.i(
+                        TAG,
+                        "notify: pic unresolved msg=$msgId " +
+                            "source=${(pic?.let { invokeGetter(it, "getSourcePath") } as? String)?.take(70)} " +
+                            "thumbs=${thumbs?.values?.map { (it as? String)?.take(40) }} " +
+                            "url=${(pic?.let { invokeGetter(it, "getOriginImageUrl") } as? String)?.take(50)}",
+                    )
+                }
+            }
             summary = when (type) {
                 ELEMENT_TYPE_TEXT -> {
                     val text = invokeGetter(element, "getTextElement")
                     (text?.let { invokeGetter(it, "getContent") } as? String).orEmpty()
                 }
                 ELEMENT_TYPE_PIC -> "[图片]"
-                ELEMENT_TYPE_FILE -> "[文件]"
+                ELEMENT_TYPE_FILE, ELEMENT_TYPE_ONLINE_FILE -> "[文件]"
                 ELEMENT_TYPE_PTT -> "[语音]"
                 ELEMENT_TYPE_VIDEO -> "[视频]"
                 ELEMENT_TYPE_WALLET -> "[红包]"
                 ELEMENT_TYPE_ARK -> "[卡片]"
+                ELEMENT_TYPE_FACE, ELEMENT_TYPE_FACE_BUBBLE -> {
+                    isFace = true
+                    val face = invokeGetter(element, "getFaceElement")
+                    val rawFaceIndex =
+                        (face?.let { invokeGetter(it, "getFaceIndex") } as? Number)?.toInt() ?: 0
+                    var faceText = (face?.let { invokeGetter(it, "getFaceText") } as? String)
+                        ?.trim()
+                        .orEmpty()
+                    if (faceText.isBlank() || faceText == "[]" ||
+                        normalizeFaceText(faceText) == "表情"
+                    ) {
+                        faceText = systemFaceDesc(rawFaceIndex).ifBlank { faceText }
+                    }
+                    val name = normalizeFaceText(faceText)
+                    if (isSuperEmojiFace(face)) {
+                        val faceIndex =
+                            (face?.let { invokeGetter(it, "getFaceIndex") } as? Number)?.toInt() ?: 0
+                        val faceInfo = timSuperEmojiInfo(faceIndex)
+                        val packId = (face?.let { invokeGetter(it, "getPackId") } as? String)
+                            .orEmpty().ifBlank { faceInfo?.packId.orEmpty() }
+                        val stickerId = (face?.let { invokeGetter(it, "getStickerId") } as? String)
+                            .orEmpty().ifBlank { faceInfo?.stickerId.orEmpty() }
+                        val (_, staticPath) = superEmojiAssetPaths(
+                            serverId = faceIndex,
+                            packId = packId,
+                            stickerId = stickerId,
+                            resultId = (face?.let { invokeGetter(it, "getResultId") } as? String).orEmpty(),
+                            surpriseId = (face?.let { invokeGetter(it, "getSurpriseId") } as? String).orEmpty(),
+                        )
+                        if (!staticPath.isNullOrBlank()) {
+                            imagePath = staticPath
+                            hasImage = true
+                        }
+                    }
+                    if (!hasImage) {
+                        faceImagePathByServerId(rawFaceIndex)?.let { path ->
+                            imagePath = path
+                            hasImage = true
+                        }
+                    }
+                    if (name.isBlank()) {
+                        "[表情]"
+                    } else {
+                        rememberQuickReplyFace(name, rawFaceIndex)
+                        qqFaceDisplay(name)
+                    }
+                }
+                ELEMENT_TYPE_MARKET_FACE -> {
+                    isFace = true
+                    val image = runCatching { resolveMarketFaceImage(element, msgId) }.getOrNull()
+                    if (image?.path != null) {
+                        imagePath = image.path
+                        hasImage = true
+                    }
+                    "[表情]"
+                }
+                ELEMENT_TYPE_AV_RECORD -> "[语音通话]"
+                ELEMENT_TYPE_MULTI_FORWARD, ELEMENT_TYPE_TOFU_RECORD -> "[聊天记录]"
+                ELEMENT_TYPE_SHARE_LOCATION -> "[位置]"
                 else -> ""
             }
             if (summary.isNotBlank()) break
+            // elementType 与 TIM 版本不一致时，直接看有没有文本内容（比死抠 type 更稳）。
+            val text = invokeGetter(element, "getTextElement")
+            val content = (text?.let { invokeGetter(it, "getContent") } as? String).orEmpty()
+            if (content.isNotBlank()) {
+                summary = content
+                break
+            }
         }
         // 灰条/系统提示不作为新消息通知（例如“撤回了一条消息”“入群提示”）。
         val hasGrayTip = elements.any { element ->
@@ -21359,8 +21663,29 @@ internal object TimBridge {
         if (summary.isBlank() && hasGrayTip) return null
         if (summary.isBlank()) {
             summary = if (invokeGetter(record, "getMultiForwardMsgElement") != null) "[聊天记录]" else "[新消息]"
+            if (notifyPreviewLoggedAt.compareAndSet(
+                    0L,
+                    android.os.SystemClock.uptimeMillis(),
+                )
+            ) {
+                val types = elements.mapNotNull { element ->
+                    element ?: return@mapNotNull null
+                    (invokeGetter(element, "getElementType") as? Number)?.toInt()
+                }
+                Log.i(TAG, "notify: preview unknown elements=$types")
+            }
         }
-        return NotifyPreview(isMe = isMe, sender = sender, summary = summary.replace('\n', ' ').take(60))
+        return NotifyPreview(
+            isMe = isMe,
+            sender = sender,
+            senderUid = senderUid,
+            senderUin = senderUin,
+            summary = summary.replace('\n', ' ').take(60),
+            imagePath = imagePath,
+            hasImage = hasImage,
+            isFace = isFace,
+            msgId = msgId,
+        )
     }
 
     private fun notificationPendingIntent(context: Context, chatId: String): android.app.PendingIntent? = runCatching {
@@ -21377,6 +21702,381 @@ internal object TimBridge {
         val flags = android.app.PendingIntent.FLAG_UPDATE_CURRENT or
             (if (android.os.Build.VERSION.SDK_INT >= 23) android.app.PendingIntent.FLAG_IMMUTABLE else 0)
         android.app.PendingIntent.getActivity(context, chatId.hashCode(), intent, flags)
+    }.getOrNull()
+
+    /** MessagingStyle：每条通知保留最近 5 条消息，显示头像/发送者/正文。 */
+    private fun appendNotifyLine(chatId: String, preview: NotifyPreview, at: Long): List<NotifyLine> =
+        synchronized(notifyLines) {
+            val list = notifyLines.getOrPut(chatId) { ArrayList() }
+            val line = NotifyLine(
+                sender = preview.sender,
+                senderUid = preview.senderUid,
+                senderUin = preview.senderUin,
+                text = if (preview.isFace && preview.imagePath != null) {
+                    "\u200B"
+                } else {
+                    preview.summary
+                },
+                at = at,
+                isMe = preview.isMe,
+                imagePath = preview.imagePath,
+                msgId = preview.msgId,
+            )
+            // 同一 msgId 只更新，不重复加行（图片下载完成后会重新走一次通知构建）。
+            val index = if (preview.msgId != 0L) {
+                list.indexOfFirst { it.msgId == preview.msgId }
+            } else {
+                -1
+            }
+            if (index >= 0) list[index] = line else list.add(line)
+            while (list.size > 5) list.removeAt(0)
+            list.toList()
+        }
+
+    private fun buildMessagingStyle(
+        context: Context,
+        chatId: String,
+        info: NotifyChatInfo,
+        lines: List<NotifyLine>,
+    ): android.app.Notification.Style? = runCatching {
+        val meBuilder = android.app.Person.Builder().setName("我").setKey("me")
+        selfAvatarBitmap()?.let {
+            meBuilder.setIcon(android.graphics.drawable.Icon.createWithBitmap(it))
+        }
+        val style = android.app.Notification.MessagingStyle(meBuilder.build())
+        style.conversationTitle = info.name.take(40)
+        style.isGroupConversation = info.isGroup
+        lines.forEach { line ->
+            val person = android.app.Person.Builder()
+                .setName(line.sender)
+                .setKey(line.senderUid.ifBlank { line.senderUin.toString() })
+            if (line.isMe) {
+                selfAvatarBitmap()?.let {
+                    person.setIcon(android.graphics.drawable.Icon.createWithBitmap(it))
+                }
+            } else {
+                personIcon(chatId, line)?.let { person.setIcon(it) }
+            }
+            val message = android.app.Notification.MessagingStyle.Message(
+                line.text,
+                line.at,
+                person.build(),
+            )
+            line.imagePath?.let { path ->
+                notificationFileUri(context, path)?.let { uri ->
+                    setMessageData(message, uri)
+                }
+            }
+            style.addMessage(message)
+        }
+        style
+    }.getOrNull()
+
+    private val notifyAvatarBitmaps = ConcurrentHashMap<String, android.graphics.Bitmap>()
+
+    /** 头像文件 → 缩放到通知用的方形 Bitmap（只缓存有限数量）。 */
+    private fun avatarBitmap(path: String?): android.graphics.Bitmap? {
+        path ?: return null
+        notifyAvatarBitmaps[path]?.let { return it }
+        return runCatching {
+            val bitmap = android.graphics.BitmapFactory.decodeFile(path) ?: return@runCatching null
+            val size = 128
+            val scaled = android.graphics.Bitmap.createScaledBitmap(bitmap, size, size, true)
+            if (notifyAvatarBitmaps.size > 100) notifyAvatarBitmaps.clear()
+            notifyAvatarBitmaps[path] = scaled
+            scaled
+        }.getOrNull()
+    }
+
+    private fun personIcon(chatId: String, line: NotifyLine): android.graphics.drawable.Icon? {
+        val path = runCatching {
+            val meta = chatMeta[chatId] ?: return@runCatching null
+            if (meta.isGroup) {
+                memberAvatarPath(line.senderUid, line.senderUin)
+            } else {
+                chatAvatarPath(meta)
+            }
+        }.getOrNull() ?: return null
+        notifyPersonIcons[path]?.let { return it }
+        val bitmap = avatarBitmap(path) ?: return null
+        return android.graphics.drawable.Icon.createWithBitmap(bitmap).also {
+            if (notifyPersonIcons.size > 100) notifyPersonIcons.clear()
+            notifyPersonIcons[path] = it
+        }
+    }
+
+    private fun selfAvatarBitmap(): android.graphics.Bitmap? = avatarBitmap(selfAvatarPath())
+
+    /** TIM 原生通知已经拿到图片缩略图时，模块通知直接复用它的 largeIcon（比再下载快）。 */
+    private fun nativeChatLargeIcon(
+        context: Context,
+        manager: android.app.NotificationManager,
+        title: String,
+    ): android.graphics.Bitmap? {
+        if (title.isBlank()) return null
+        return runCatching {
+            manager.activeNotifications.orEmpty().firstNotNullOfOrNull { item ->
+                if (item.packageName != context.packageName) return@firstNotNullOfOrNull null
+                val channel = item.notification.channelId ?: return@firstNotNullOfOrNull null
+                if (channel !in NATIVE_CHAT_CHANNELS) return@firstNotNullOfOrNull null
+                val nativeTitle = item.notification.extras
+                    ?.getCharSequence(android.app.Notification.EXTRA_TITLE)
+                    ?.toString()
+                if (nativeTitle != title) return@firstNotNullOfOrNull null
+                val icon = item.notification.getLargeIcon()
+                    ?: return@firstNotNullOfOrNull null
+                val drawable = icon.loadDrawable(context) ?: return@firstNotNullOfOrNull null
+                val size = 256
+                val bitmap = android.graphics.Bitmap.createBitmap(
+                    size,
+                    size,
+                    android.graphics.Bitmap.Config.ARGB_8888,
+                )
+                val canvas = android.graphics.Canvas(bitmap)
+                drawable.setBounds(0, 0, size, size)
+                drawable.draw(canvas)
+                bitmap
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * MessagingStyle.Message.setData 的参数顺序在 Android 37 从 (Uri, String) 改成了
+     * (String, Uri)，这里按运行时方法签名反射调用，兼容新旧系统。
+     */
+    private fun setMessageData(message: Any, uri: android.net.Uri) {
+        runCatching {
+            val methods = message.javaClass.methods.filter { it.name == "setData" }
+            val modern = methods.firstOrNull {
+                it.parameterTypes.size == 2 &&
+                    it.parameterTypes[0] == String::class.java &&
+                    it.parameterTypes[1] == android.net.Uri::class.java
+            }
+            if (modern != null) {
+                modern.invoke(message, "image/*", uri)
+            } else {
+                methods.firstOrNull {
+                    it.parameterTypes.size == 2 &&
+                        it.parameterTypes[0] == android.net.Uri::class.java &&
+                        it.parameterTypes[1] == String::class.java
+                }?.invoke(message, uri, "image/*")
+            }
+        }.onFailure {
+            Log.w(TAG, "notify: set message data failed: ${it.javaClass.simpleName} ${it.message}")
+        }
+    }
+
+    /** 图片消息 → TIM FileProvider URI，供 MessagingStyle 附件预览。 */
+    private fun notificationFileUri(context: Context, path: String): android.net.Uri? = runCatching {
+        androidx.core.content.FileProvider.getUriForFile(
+            context,
+            "com.tencent.tim.fileprovider",
+            java.io.File(path),
+        )
+    }.onFailure {
+        Log.w(TAG, "notify: image uri failed: ${it.javaClass.simpleName} ${it.message}")
+    }.getOrNull()
+
+    private fun chatAvatarBitmap(chatId: String): android.graphics.Bitmap? = runCatching {
+        val meta = chatMeta[chatId] ?: return@runCatching null
+        avatarBitmap(chatAvatarPath(meta))
+    }.getOrNull()
+
+    /**
+     * 发布会话动态 shortcut + 气泡元数据：SystemUI 才会把通知归到「对话」并允许气泡。
+     * 失败（例如 launcher 不支持）直接忽略，不影响普通通知。
+     */
+    private fun ensureConversationUi(
+        context: Context,
+        chatId: String,
+        info: NotifyChatInfo,
+    ): String? = runCatching {
+        val shortcutId = "m3tim_chat_${chatId.hashCode()}"
+        val cl = hostClassLoader() ?: return@runCatching null
+        val splashClass = Class.forName(
+            "com.tencent.mobileqq.activity.SplashActivity",
+            false,
+            cl,
+        )
+        val target = Intent(context, splashClass).apply {
+            action = Intent.ACTION_VIEW
+            putExtra(com.material3tim.data.source.NavigationRequests.EXTRA_CHAT_ID, chatId)
+        }
+        val avatar = chatAvatarBitmap(chatId)
+        val icon = if (avatar != null) {
+            androidx.core.graphics.drawable.IconCompat.createWithBitmap(avatar)
+        } else {
+            androidx.core.graphics.drawable.IconCompat.createWithResource(
+                context,
+                timNotificationIconRes(),
+            )
+        }
+        val shortcut = androidx.core.content.pm.ShortcutInfoCompat.Builder(context, shortcutId)
+            .setShortLabel(info.name.take(10))
+            .setLongLabel(info.name.take(40))
+            .setIcon(icon)
+            .setIntent(target)
+            .setLongLived(true)
+            .build()
+        androidx.core.content.pm.ShortcutManagerCompat.pushDynamicShortcut(context, shortcut)
+        shortcutId
+    }.onFailure {
+        Log.w(TAG, "notify: conversation shortcut failed: ${it.javaClass.simpleName} ${it.message}")
+    }.getOrNull()
+
+    /**
+     * 快捷回复发送成功后，把「我」的这条消息追加进 MessagingStyle 并重建通知，
+     * 而不是直接 cancel 掉通知。
+     */
+    internal fun onQuickReplySent(chatId: String, rawText: String) {
+        val decoded = QqFaceEmoji.decodeChoice(rawText)
+        val trimmed = (decoded?.first ?: QqFaceEmoji.stripChoiceMarks(rawText)).trim()
+        if (trimmed.isBlank()) return
+        val encodedId = decoded?.second ?: 0
+        val singleFace = trimmed.length > 2 &&
+            trimmed.startsWith("[") &&
+            trimmed.endsWith("]") &&
+            !trimmed.substring(1, trimmed.length - 1).contains('[')
+        val faceName = when {
+            singleFace -> normalizeFaceText(trimmed)
+            encodedId > 0 -> systemFaceItem(encodedId)?.desc
+                ?: timSuperEmojiInfo(encodedId)?.desc
+                ?: ""
+            else -> ""
+        }
+        val faceImage = when {
+            encodedId > 0 -> faceImagePathByServerId(encodedId)
+            faceName.isNotBlank() -> {
+                val id = quickFaceServerIds()[faceName] ?: 0
+                faceImagePathByServerId(id)
+            }
+            else -> null
+        }
+        val display = when {
+            faceImage != null -> "\u200B"
+            singleFace -> qqFaceDisplay(faceName)
+            else -> trimmed
+        }
+        synchronized(notifyLines) {
+            val list = notifyLines.getOrPut(chatId) { ArrayList() }
+            list.add(
+                NotifyLine(
+                    sender = "我",
+                    senderUid = "",
+                    senderUin = 0L,
+                    text = display.replace('\n', ' ').take(60),
+                    at = System.currentTimeMillis(),
+                    isMe = true,
+                    imagePath = faceImage,
+                ),
+            )
+            while (list.size > 5) list.removeAt(0)
+        }
+        val record = lastNotifyRecord[chatId] ?: return
+        notifyExecutor.execute {
+            runCatching { maybePostMessageNotification(chatId, record) }
+        }
+    }
+
+    /** 通知快捷回复 action（RemoteInput → ReplyReceiver 广播）。 */
+    private fun replyAction(
+        context: Context,
+        chatId: String,
+    ): android.app.Notification.Action? = runCatching {
+        val choices = LinkedHashMap<String, CharSequence>()
+        quickReplyTexts().forEach { text ->
+            if (text.isBlank()) return@forEach
+            val singleFace = Regex("""^\s*\[([^\[\]]{1,12})\]\s*$""").find(text)
+            if (singleFace != null) {
+                val name = normalizeFaceText(singleFace.groupValues[1])
+                // 显示层统一转成 emoji（多对一也显示近似值）；
+                // 发送时靠零宽 serverId 精确还原，不再需要为了发送正确而显示 [名字]。
+                val display = QqFaceEmoji.display("[$name]")
+                val serverId = quickFaceServerId(name)
+                choices.putIfAbsent(
+                    text,
+                    if (serverId > 0) {
+                        QqFaceEmoji.encodeChoice(display, serverId)
+                    } else {
+                        display
+                    },
+                )
+            } else {
+                // 混合文本保留原始 [描述]，sendTextMessage 会按 TIM 表情表发真实小黄脸。
+                choices.putIfAbsent(text, text)
+            }
+        }
+        var imageChoices = 0
+        quickReplyFaces().forEach { name ->
+            val token = "[$name]"
+            if (choices.containsKey(token)) return@forEach
+            // 普通/超级表情都显示近似 emoji，并附加不可见 serverId；点选后发真 QQ 表情。
+            // 多对一 Unicode（如 😁=呲牙/智齿）也照常显示，发送时按 serverId 精确还原。
+            val display = QqFaceEmoji.display("[$name]")
+            val serverId = quickFaceServerId(name)
+            if (serverId > 0) {
+                choices[token] = QqFaceEmoji.encodeChoice(display, serverId)
+                return@forEach
+            }
+            if (display != token) {
+                choices[token] = display
+                return@forEach
+            }
+            val bitmap = quickFaceImagePath(name)?.let { avatarBitmap(it) }
+            if (bitmap != null) {
+                runCatching {
+                    val scaled = android.graphics.Bitmap.createScaledBitmap(bitmap, 64, 64, true)
+                    val drawable = android.graphics.drawable.BitmapDrawable(context.resources, scaled)
+                    drawable.setBounds(0, 0, 64, 64)
+                    val spannable = android.text.SpannableString(token)
+                    spannable.setSpan(
+                        android.text.style.ImageSpan(drawable),
+                        0,
+                        spannable.length,
+                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                    choices[token] = spannable
+                    imageChoices++
+                }.onFailure {
+                    choices[token] = faceChoiceText(name)
+                }
+            } else {
+                choices[token] = faceChoiceText(name)
+            }
+        }
+        Log.i(
+            TAG,
+            "notify: quick choices=${choices.size} imageChoices=$imageChoices " +
+                "labels=${choices.values.take(4).map { QqFaceEmoji.stripChoiceMarks(it.toString()).take(12) }}",
+        )
+        val remoteInput = android.app.RemoteInput.Builder(ReplyReceiver.INPUT_KEY)
+            .setLabel("回复")
+            .setChoices(choices.values.take(4).toTypedArray())
+            .build()
+        val intent = Intent(ReplyReceiver.ACTION_REPLY).apply {
+            setPackage(context.packageName)
+            putExtra(ReplyReceiver.EXTRA_CHAT_ID, chatId)
+        }
+        val mutable = if (android.os.Build.VERSION.SDK_INT >= 31) {
+            android.app.PendingIntent.FLAG_MUTABLE
+        } else {
+            0
+        }
+        val flags = android.app.PendingIntent.FLAG_UPDATE_CURRENT or mutable
+        val pending = android.app.PendingIntent.getBroadcast(
+            context,
+            chatId.hashCode() xor 0x5245504C,
+            intent,
+            flags,
+        )
+        android.app.Notification.Action.Builder(
+            android.graphics.drawable.Icon.createWithResource(
+                context,
+                android.R.drawable.ic_menu_send,
+            ),
+            "回复",
+            pending,
+        ).addRemoteInput(remoteInput).build()
     }.getOrNull()
 
     /** push 线程只做入队；真正判断/发通知在单线程 executor 里（可安全阻塞查会话缓存）。 */
@@ -21397,6 +22097,36 @@ internal object TimBridge {
         }.onFailure { Log.w(TAG, "notify: enqueue failed: ${it.javaClass.simpleName} ${it.message}") }
     }
 
+    /** 通知里的图片没本地缓存：后台下载原图 URL，完成后重新构建这条通知。 */
+    private fun scheduleNotificationImageRefresh(chatId: String, record: Any?) {
+        record ?: return
+        @Suppress("UNCHECKED_CAST")
+        val elements = invokeGetter(record, "getElements") as? List<*> ?: return
+        val msgId = (invokeGetter(record, "getMsgId") as? Number)?.toLong() ?: 0L
+        for (element in elements) {
+            element ?: continue
+            val type = (invokeGetter(element, "getElementType") as? Number)?.toInt() ?: 0
+            if (type != ELEMENT_TYPE_PIC) continue
+            val pic = invokeGetter(element, "getPicElement") ?: continue
+            val elementId = (invokeGetter(element, "getElementId") as? Number)?.toLong() ?: 0L
+            if (elementId != 0L) {
+                runCatching { ensureChatContext(chatId) }
+                // 新图片没有本地缓存：让内核下载缩略图 + 原图（完成回调会回填通知）。
+                runCatching { requestVideoThumb(chatId, msgId, elementId) }
+                runCatching { requestOriginalImageDownload(chatId, msgId, elementId) }
+            }
+            val url = absoluteImageUrl(
+                invokeGetter(pic, "getOriginImageUrl") as? String,
+            ) ?: continue
+            requestImageUrlDownload(msgId, elementId, url) { path ->
+                Log.i(TAG, "notify: image ready msg=$msgId -> ${path.takeLast(40)}")
+                notifyExecutor.execute {
+                    runCatching { maybePostMessageNotification(chatId, record) }
+                }
+            }
+        }
+    }
+
     private fun maybePostMessageNotification(chatId: String, record: Any?) {
         // 前台且正在看该会话：不提醒。
         if (AppUiState.isForeground && AppUiState.currentChatId == chatId) {
@@ -21405,6 +22135,12 @@ internal object TimBridge {
         }
         val preview = notifyPreview(record) ?: return
         if (preview.isMe) return
+        lastNotifyRecord[chatId] = record ?: return
+        if (preview.msgId != 0L) {
+            notifyMsgIdToChat[preview.msgId] = chatId
+            if (notifyMsgIdToChat.size > 200) notifyMsgIdToChat.clear()
+        }
+        if (lastNotifyRecord.size > 50) lastNotifyRecord.clear()
         val info = notifyChatInfo(chatId)
         // 免打扰独立判定（不依赖 recent 加载完成；群聊未知时跳过通知，宁漏勿扰）。
         val muted = resolveNotifyMute(chatId)
@@ -21426,6 +22162,9 @@ internal object TimBridge {
                 return
             }
         ensureNotifyChannel(context)
+        if (preview.imagePath == null) {
+            scheduleNotificationImageRefresh(chatId, record)
+        }
         if (android.os.Build.VERSION.SDK_INT >= 24 &&
             notifyPermissionLogged.compareAndSet(false, true) &&
             !manager.areNotificationsEnabled()
@@ -21451,26 +22190,41 @@ internal object TimBridge {
             @Suppress("DEPRECATION")
             android.app.Notification.Builder(context)
         }
-        builder.setSmallIcon(android.R.drawable.stat_notify_chat)
-            .setContentTitle(info.name.take(40))
+        applySmallIcon(builder)
+        // 图片消息：缩略图作为 large icon，至少能在通知里看到图。
+        preview.imagePath?.let { path -> avatarBitmap(path)?.let { builder.setLargeIcon(it) } }
+        if (preview.hasImage && preview.imagePath == null) {
+            nativeImageByTitle[info.name]?.let { builder.setLargeIcon(it) }
+            nativeChatLargeIcon(context, manager, info.name)?.let {
+                builder.setLargeIcon(it)
+                Log.i(TAG, "notify: reuse native large icon chat=$chatId")
+            }
+        }
+        builder.setContentTitle(info.name.take(40))
             .setContentText(summaryText)
             .setNumber(count)
             .setWhen(nowMs)
             .setShowWhen(true)
             .setAutoCancel(true)
             .setOnlyAlertOnce(false)
-            .setGroup("m3tim_$chatId")
-        // 每个会话一条独立通知，不用 group summary 标记（否则系统会当成摘要吞掉）。
-        .setGroupSummary(false)
+            .setCategory(android.app.Notification.CATEGORY_MESSAGE)
+        // 不调用 setGroup：每个会话 id 独立，系统自动分组会额外生成一条 summary 通知。
         notificationPendingIntent(context, chatId)?.let { builder.setContentIntent(it) }
+        ensureConversationUi(context, chatId, info)?.let { builder.setShortcutId(it) }
+        val lines = appendNotifyLine(chatId, preview, nowMs)
+        buildMessagingStyle(context, chatId, info, lines)?.let { builder.setStyle(it) }
+        replyAction(context, chatId)?.let { builder.addAction(it) }
         val notification = builder.build()
         runCatching {
             manager.notify(chatId.hashCode(), notification)
+            lastModuleNotifyAt = android.os.SystemClock.uptimeMillis()
             Log.i(
                 TAG,
                 "notify: post chat=$chatId title=${info.name.take(30)} body=$summaryText " +
+                    "image=${preview.imagePath?.takeLast(40) ?: "-"} " +
                     "count=$count id=${chatId.hashCode()} channel=$NOTIFY_CHANNEL_ID",
             )
+            cancelNativeChatNotifications(manager, context.packageName)
         }.onFailure { Log.w(TAG, "notify: notify() failed chat=$chatId: ${it.javaClass.simpleName} ${it.message}") }
     }
 

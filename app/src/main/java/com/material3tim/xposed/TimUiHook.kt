@@ -34,6 +34,7 @@ internal object TimUiHook {
         hookExternalJump(module, classLoader)
         hookAnnouncementResponse(module, classLoader)
         ReplyReceiver.install(module, classLoader)
+        NativeNotifyHook.install(module, classLoader)
         Log.i(TAG, "TIM lifecycle hooks installed")
     }
 
@@ -282,5 +283,6 @@ internal object TimUiHook {
             com.material3tim.data.source.NavigationRequests.requestFromIntent(activity.intent)
         }
         UiHost.ensureHosted(module, activity)
+        runCatching { TimBridge.repostActiveNotifications() }
     }
 }
