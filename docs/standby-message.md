@@ -38,6 +38,11 @@ com.xiaomi.xmsf（MiPush Framework）
 4. 同一套 MessagingStyle、头像、图片、气泡、快捷回复；
 5. `cancelNativeChatNotifications` 清掉原生聊天 channel。
 
+MessagingStyle 的 message text 不再用零宽字符占位：单表情也会写入可读的
+emoji/`[表情名]`，表情图片仍通过 `setMessageData` 附加。这样手表、气泡摘要等
+只读文本的表面不会显示空白；MessagingStyle 本身支持 `CharSequence`/span，
+问题只是此前为了“纯图片气泡”用了 `\u200B`。
+
 ### 2.2 主进程无 UI，但被推送/Job 冷启动
 
 `PushWarmupHook` 仍会让 `TimBridge` 在内核回调上工作，只是没有 Compose/UI。

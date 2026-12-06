@@ -21851,11 +21851,9 @@ internal object TimBridge {
                 sender = preview.sender,
                 senderUid = preview.senderUid,
                 senderUin = preview.senderUin,
-                text = if (preview.isFace && preview.imagePath != null) {
-                    "\u200B"
-                } else {
-                    preview.summary
-                },
+                // 不要用零宽字符占位：手表/气泡摘要读的是 MessagingStyle 的 message text，
+                // 空白会导致它们看不到内容；图片仍通过 setMessageData 附加，支持图片的表面照常显示。
+                text = preview.summary,
                 at = at,
                 isMe = preview.isMe,
                 imagePath = preview.imagePath,
@@ -22110,11 +22108,8 @@ internal object TimBridge {
             }
             else -> null
         }
-        val display = when {
-            faceImage != null -> "\u200B"
-            singleFace -> qqFaceDisplay(faceName)
-            else -> trimmed
-        }
+        // 快捷回复发的表情也要有可读文本，供手表/气泡摘要显示；图片仍单独附加。
+        val display = if (singleFace) qqFaceDisplay(faceName) else trimmed
         synchronized(notifyLines) {
             val list = notifyLines.getOrPut(chatId) { ArrayList() }
             list.add(
