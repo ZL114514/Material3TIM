@@ -37,11 +37,17 @@ com.xiaomi.xmsf（MiPush Framework）
 3. `maybePostMessageNotification` 判断当前会话/免打扰，发 `m3tim_messages` 通知；
 4. 同一套 MessagingStyle、头像、图片、气泡、快捷回复；
 5. `cancelNativeChatNotifications` 清掉原生聊天 channel。
+   原生 NT 通知通常 `tag=null`，必须调用 `cancel(id)`；`cancel(null,id)` 不会生效。
 
 MessagingStyle 的 message text 不再用零宽字符占位：单表情也会写入可读的
 emoji/`[表情名]`，表情图片仍通过 `setMessageData` 附加。这样手表、气泡摘要等
 只读文本的表面不会显示空白；MessagingStyle 本身支持 `CharSequence`/span，
 问题只是此前为了“纯图片气泡”用了 `\u200B`。
+
+表情名解析优先用 `FaceElement.faceText`；为空/`表情` 时直接调
+`QQSysFaceUtil.convertToLocal + getFaceDescription` 反查，避免 `loadSystemFaces()`
+的 order/ani 过滤漏项。超级表情再用 `timSuperEmojiInfo(serverId).desc` 兜底；
+`菜汪` 这类没有单一 emoji 的映射用组合文本（`🥬🐶`）。
 
 ### 2.2 主进程无 UI，但被推送/Job 冷启动
 

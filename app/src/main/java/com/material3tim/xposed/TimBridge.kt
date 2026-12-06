@@ -845,6 +845,36 @@ internal object TimBridge {
     internal fun moduleHandledSince(at: Long): Boolean =
         lastModuleHandleAt >= at || lastModuleNotifyAt >= at
 
+    /**
+     * 当前通知栏里是否已有同一会话的模块通知。
+     * 原生通知可能比模块通知晚到；这时不能只比时间戳，否则会把原生兜底又放出来。
+     */
+    internal fun hasActiveModuleNotification(title: String): Boolean = runCatching {
+        if (title.isBlank()) return@runCatching false
+        val context = notifyContext() ?: return@runCatching false
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE)
+            as? android.app.NotificationManager ?: return@runCatching false
+        manager.activeNotifications.orEmpty().any { item ->
+            if (item.packageName != context.packageName) return@any false
+            if (item.notification.channelId != NOTIFY_CHANNEL_ID) return@any false
+            val extras = item.notification.extras ?: return@any false
+            val moduleTitle = extras
+                .getCharSequence(android.app.Notification.EXTRA_CONVERSATION_TITLE)
+                ?.toString()
+                ?: extras.getCharSequence(android.app.Notification.EXTRA_TITLE)?.toString()
+            !moduleTitle.isNullOrBlank() &&
+                (title.contains(moduleTitle) || moduleTitle.contains(title))
+        }
+    }.getOrDefault(false)
+
+    /** 清掉 TIM 原生聊天通知（主进程回到前台/模块通知晚到兜底）。 */
+    internal fun cleanupNativeChatNotifications() {
+        val context = notifyContext() ?: return
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE)
+            as? android.app.NotificationManager ?: return
+        cancelNativeChatNotifications(manager, context.packageName)
+    }
+
     private fun hostClassLoader(): ClassLoader? = MainModule.hostClassLoader
 
     /** 只初始化 kernel 本身；各个子服务在 [ensureServices] 里懒加载重试（kernel 也可能晚就绪）。 */
@@ -21135,8 +21165,13 @@ internal object TimBridge {
                 if (item.packageName != packageName) return@forEach
                 val channel = item.notification.channelId ?: return@forEach
                 if (channel !in NATIVE_CHAT_CHANNELS) return@forEach
-                manager.cancel(item.tag, item.id)
-                Log.i(TAG, "notify: cancel native chat id=${item.id} channel=$channel")
+                // 原生 NT 通知通常 tag=null；必须走 cancel(id)，cancel(null,id) 不会生效。
+                if (item.tag == null) {
+                    manager.cancel(item.id)
+                } else {
+                    manager.cancel(item.tag, item.id)
+                }
+                Log.i(TAG, "notify: cancel native chat id=${item.id} tag=${item.tag} channel=$channel")
             }
         }
     }
@@ -21245,6 +21280,7 @@ internal object TimBridge {
 
     private var systemFaceServerCache: Map<Int, String>? = null
     private var systemFaceItemCache: Map<Int, SystemFaceItem>? = null
+    private val systemFaceDescDirectCache = ConcurrentHashMap<Int, String>()
 
     /** FaceElement.faceIndex → TIM 本地小黄脸资源（imagePath 是 APK/缓存里的 PNG）。 */
     private fun systemFaceItem(serverId: Int): SystemFaceItem? {
@@ -21261,6 +21297,31 @@ internal object TimBridge {
     private fun systemFaceDesc(serverId: Int): String {
         if (serverId <= 0) return ""
         systemFaceServerCache?.get(serverId)?.let { return it }
+        systemFaceDescDirectCache[serverId]?.let { return it }
+        // 直接调 TIM 的 convertToLocal + getFaceDescription，避免 loadSystemFaces 的
+        // orderList/aniOrder 过滤导致部分表情（如 serverId=54 可怜）查不到描述。
+        val direct = runCatching {
+            val cl = hostClassLoader() ?: return@runCatching ""
+            val faceUtil = Class.forName(
+                "com.tencent.mobileqq.emoticon.QQSysFaceUtil",
+                false,
+                cl,
+            )
+            val localId = (faceUtil
+                .getMethod("convertToLocal", Int::class.javaPrimitiveType)
+                .invoke(null, serverId) as? Number)?.toInt() ?: return@runCatching ""
+            (faceUtil
+                .getMethod("getFaceDescription", Int::class.javaPrimitiveType)
+                .invoke(null, localId) as? String)
+                .orEmpty()
+        }.getOrDefault("")
+        if (direct.isNotBlank()) {
+            val desc = normalizeFaceText(direct)
+            if (desc.isNotBlank()) {
+                systemFaceDescDirectCache[serverId] = desc
+                return desc
+            }
+        }
         val map = runCatching {
             loadSystemFaces()
                 ?.mapNotNull { item ->
@@ -21690,8 +21751,22 @@ internal object TimBridge {
                     ) {
                         faceText = systemFaceDesc(rawFaceIndex).ifBlank { faceText }
                     }
-                    val name = normalizeFaceText(faceText)
-                    if (isSuperEmojiFace(face)) {
+                    val isSuper = isSuperEmojiFace(face)
+                    var name = normalizeFaceText(faceText)
+                    if (name.isBlank() || name == "表情") {
+                        val fallback = if (isSuper) {
+                            timSuperEmojiInfo(rawFaceIndex)?.desc
+                        } else {
+                            systemFaceDesc(rawFaceIndex)
+                        }
+                        if (!fallback.isNullOrBlank()) name = normalizeFaceText(fallback)
+                    }
+                    Log.i(
+                        TAG,
+                        "notify: face text='${faceText.take(20)}' index=$rawFaceIndex " +
+                            "super=$isSuper name='$name' display='${qqFaceDisplay(name)}'",
+                    )
+                    if (isSuper) {
                         val faceIndex =
                             (face?.let { invokeGetter(it, "getFaceIndex") } as? Number)?.toInt() ?: 0
                         val faceInfo = timSuperEmojiInfo(faceIndex)
@@ -22414,6 +22489,10 @@ internal object TimBridge {
                     "count=$count id=${chatId.hashCode()} channel=$NOTIFY_CHANNEL_ID",
             )
             cancelNativeChatNotifications(manager, context.packageName)
+            // 原生 NT 通知可能比模块通知晚几百毫秒发布；稍后再清一次，避免残留。
+            mainHandler.postDelayed({
+                runCatching { cancelNativeChatNotifications(manager, context.packageName) }
+            }, 1_500L)
         }.onFailure { Log.w(TAG, "notify: notify() failed chat=$chatId: ${it.javaClass.simpleName} ${it.message}") }
     }
 

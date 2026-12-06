@@ -45,7 +45,13 @@ internal object NativeNotifyHook {
         Log.i(TAG, "notify: hold native chat id=$id tag=$tag")
         holdHandler.postDelayed({
             val item = held.remove(key) ?: return@postDelayed
-            if (TimBridge.moduleHandledSince(item.at)) {
+            val nativeTitle = item.notification.extras
+                ?.getCharSequence(Notification.EXTRA_TITLE)
+                ?.toString()
+                .orEmpty()
+            if (TimBridge.moduleHandledSince(item.at) ||
+                TimBridge.hasActiveModuleNotification(nativeTitle)
+            ) {
                 Log.i(TAG, "notify: held native handled by module id=${item.id}")
                 return@postDelayed
             }

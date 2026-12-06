@@ -330,6 +330,8 @@ internal object TimUiHook {
         // 息屏/后台期间暂缓的会话列表刷新，回前台补一次。
         runCatching { TimBridge.onAppForeground() }
         runCatching { TimBridge.repostActiveNotifications() }
+        // 清掉可能晚到的 TIM 原生聊天通知；模块自己的通知会保留。
+        runCatching { TimBridge.cleanupNativeChatNotifications() }
         // 用户回到 TIM：阶梯唤醒链停止，后续交给正常前后台生命周期。
         runCatching { MsfWakeHook.onAppForeground(activity) }
         // 冷启动：从通知点进来时 launcher intent 带会话 id（热启动走 hookNewIntent）。
