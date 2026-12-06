@@ -811,8 +811,22 @@ internal object TimBridge {
     /** 模块 UI/内核监听是否已安装（后台被 MSF 拉起的进程可能还没装）。 */
     internal fun isInstalled(): Boolean = isHost
 
+    /**
+     * 主进程无 UI 冷启动（待机推送）时提前安装消息监听。
+     * 内核/运行时未就绪返回 false，由调用方重试。
+     */
+    internal fun warmUpPushListener(): Boolean {
+        install()
+        if (!ensureServices()) return false
+        return msgListenerRegistered
+    }
+
     @Volatile
     private var lastModuleNotifyAt = 0L
+
+    /** 模块最近一次真正处理某条新消息的时间（包括免打扰/当前会话跳过）。 */
+    @Volatile
+    private var lastModuleHandleAt = 0L
 
     /**
      * 是否拦截 TIM 原生聊天通知：只在模块自己刚刚成功发过通知的窗口内拦截，
@@ -822,6 +836,14 @@ internal object TimBridge {
         isHost &&
             !UiHost.isNativeUiMode() &&
             android.os.SystemClock.uptimeMillis() - lastModuleNotifyAt < 20_000L
+
+    /** 主进程已有模块监听：可以先压住原生通知，等模块处理结果再决定是否放行。 */
+    internal fun shouldHoldNativeChatNotify(): Boolean =
+        isHost && !UiHost.isNativeUiMode()
+
+    /** `at` 之后模块是否已经处理过消息（发通知/免打扰跳过/当前会话跳过都算）。 */
+    internal fun moduleHandledSince(at: Long): Boolean =
+        lastModuleHandleAt >= at || lastModuleNotifyAt >= at
 
     private fun hostClassLoader(): ClassLoader? = MainModule.hostClassLoader
 
@@ -21184,6 +21206,7 @@ internal object TimBridge {
             bmp
         }.getOrNull() ?: return
         nativeImageByTitle[title] = bitmap
+        if (nativeImageByTitle.size > 20) nativeImageByTitle.clear()
         Log.i(TAG, "notify: capture native image title=${title.take(20)}")
         val targets = notifyChatInfoCache.entries
             .filter { it.value.name == title }
@@ -21371,6 +21394,9 @@ internal object TimBridge {
     private val notifyChannelCreated = java.util.concurrent.atomic.AtomicBoolean(false)
     private val notifyPermissionLogged = java.util.concurrent.atomic.AtomicBoolean(false)
     private val notifyPreviewLoggedAt = java.util.concurrent.atomic.AtomicLong(0L)
+
+    /** :MSF 待机通知替换也要拿宿主 Context；保持和主进程通知同一套兜底。 */
+    internal fun notificationContext(): Context? = notifyContext()
 
     /** 通知用的 Context：模块 Context 优先，TIM Application/ActivityThread 兜底（后台时模块 Context 可能还在）。 */
     private fun notifyContext(): Context? =
@@ -22266,13 +22292,15 @@ internal object TimBridge {
             return
         }
         val preview = notifyPreview(record) ?: return
+        val handleAt = android.os.SystemClock.uptimeMillis()
+        lastModuleHandleAt = handleAt
         if (preview.isMe) return
         lastNotifyRecord[chatId] = record ?: return
         if (preview.msgId != 0L) {
             notifyMsgIdToChat[preview.msgId] = chatId
             if (notifyMsgIdToChat.size > 200) notifyMsgIdToChat.clear()
         }
-        if (lastNotifyRecord.size > 50) lastNotifyRecord.clear()
+        if (lastNotifyRecord.size > 20) lastNotifyRecord.clear()
         val info = notifyChatInfo(chatId)
         // 免打扰独立判定（不依赖 recent 加载完成；群聊未知时跳过通知，宁漏勿扰）。
         val muted = resolveNotifyMute(chatId)
@@ -22476,6 +22504,53 @@ internal object TimBridge {
             Log.w(TAG, "notify: mipush post failed: ${it.javaClass.simpleName} ${it.message}")
         }.getOrDefault(false)
     }
+
+    /**
+     * 待机离线消息（:MSF 进程）原生通知的模块化替换。
+     *
+     * 仍然使用原生 tag/id/channel 发布：声音/振动由原生 channel 和原生方法负责，
+     * 不会因为模块再发一条通知而重复提醒。待机时 ReplyReceiver 还没注册，所以
+     * 这里不加 RemoteInput，点击只负责落到模块聊天页。
+     */
+    internal fun buildStandbyNotification(
+        context: Context,
+        info: StandbyNotifyHook.PushInfo,
+        native: android.app.Notification,
+    ): android.app.Notification? = runCatching {
+        ensureNotifyChannel(context)
+        val channelId = native.channelId ?: NOTIFY_CHANNEL_ID
+        val builder = android.app.Notification.Builder(context, channelId)
+        applySmallIcon(builder)
+        // 原生通知已经解出头像大图，直接复用，避免在 :MSF 里再查内核。
+        native.getLargeIcon()?.let { builder.setLargeIcon(it) }
+        native.deleteIntent?.let { builder.setDeleteIntent(it) }
+        val nativeTitle = native.extras
+            ?.getCharSequence(android.app.Notification.EXTRA_TITLE)
+            ?.toString()
+            .orEmpty()
+        val nativeText = native.extras
+            ?.getCharSequence(android.app.Notification.EXTRA_TEXT)
+            ?.toString()
+            .orEmpty()
+        val title = info.title.ifBlank { nativeTitle }.ifBlank { "新消息" }
+        val body = nativeText.ifBlank { info.message }.ifBlank { "新消息" }
+        val whenMs = native.`when`.takeIf { it > 0L } ?: System.currentTimeMillis()
+        builder.setContentTitle(title.take(40))
+            .setContentText(body.take(80))
+            .setWhen(whenMs)
+            .setShowWhen(true)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(false)
+            .setCategory(android.app.Notification.CATEGORY_MESSAGE)
+            .setVisibility(native.visibility)
+            .setStyle(android.app.Notification.BigTextStyle().bigText(body.take(200)))
+        // 模块点击入口优先；宿主类还没就绪时退回原生点击，至少通知还能打开 TIM。
+        (pushPendingIntent(context, info.chatId, info.chatType, info.peerUin)
+            ?: native.contentIntent)?.let { builder.setContentIntent(it) }
+        builder.build()
+    }.onFailure {
+        Log.w(TAG, "standby: build notification failed: ${it.javaClass.simpleName} ${it.message}")
+    }.getOrNull()
 
     /** 离线推送的点击 PendingIntent：有 chatId 直接带，否则带 chatType/uin 让 UI 解析。 */
     private fun pushPendingIntent(

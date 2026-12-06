@@ -25,8 +25,18 @@ internal object TimUiHook {
         hookActivityResume(module)
         hookWindowFocus(module)
         hookLifecycle(module, "onPause") { activity -> UiHost.onActivityPause(activity) }
-        hookLifecycle(module, "onStop") { activity -> UiHost.onActivityStop(activity) }
-        hookLifecycle(module, "onDestroy") { activity -> UiHost.onActivityDestroyed(activity) }
+        hookLifecycle(module, "onStop") { activity ->
+            UiHost.onActivityStop(activity)
+            MsfWakeHook.onMainActivityStopped(activity)
+        }
+        hookLifecycle(module, "onDestroy") { activity ->
+            UiHost.onActivityDestroyed(activity)
+            MsfWakeHook.onMainActivityDestroyed(activity)
+        }
+        // TIM 的 AppActivity/SplashActivity 可能重写生命周期但不调用 super，
+        // 单独补 hook 用于划掉任务后的阶梯唤醒触发。
+        hookHostLifecycle(module, classLoader, "mqq.app.AppActivity")
+        hookHostLifecycle(module, classLoader, "com.tencent.mobileqq.activity.SplashActivity")
         hookNewIntent(module)
         hookBackPressed(module, classLoader)
         hookKeyDown(module, classLoader)
@@ -34,7 +44,10 @@ internal object TimUiHook {
         hookExternalJump(module, classLoader)
         hookAnnouncementResponse(module, classLoader)
         MiPushHook.install(module, classLoader)
+        StandbyNotifyHook.install(module, classLoader)
         NativeNotifyHook.install(module, classLoader)
+        PushWarmupHook.install(module, classLoader)
+        MsfWakeHook.install(module, classLoader)
         ReplyReceiver.install(module, classLoader)
         Log.i(TAG, "TIM lifecycle hooks installed")
     }
@@ -86,6 +99,40 @@ internal object TimUiHook {
             val result = chain.proceed()
             (chain.thisObject as? Activity)?.let(callback)
             result
+        }
+    }
+
+    /** hook 宿主类自己声明的生命周期（AppActivity 等可能不调用 Activity.super）。 */
+    private fun hookHostLifecycle(
+        module: MainModule,
+        classLoader: ClassLoader,
+        className: String,
+    ) {
+        val clazz = runCatching { Class.forName(className, false, classLoader) }.getOrNull()
+            ?: return
+        val stop = clazz.declaredMethods.firstOrNull {
+            it.name == "onStop" && it.parameterCount == 0
+        }
+        val destroy = clazz.declaredMethods.firstOrNull {
+            it.name == "onDestroy" && it.parameterCount == 0
+        }
+        if (stop != null) {
+            runCatching {
+                module.hook(stop).intercept { chain ->
+                    val result = chain.proceed()
+                    (chain.thisObject as? Activity)?.let { MsfWakeHook.onMainActivityStopped(it) }
+                    result
+                }
+            }.onFailure { Log.w(TAG, "hook $className.onStop failed: ${it.message}") }
+        }
+        if (destroy != null) {
+            runCatching {
+                module.hook(destroy).intercept { chain ->
+                    val result = chain.proceed()
+                    (chain.thisObject as? Activity)?.let { MsfWakeHook.onMainActivityDestroyed(it) }
+                    result
+                }
+            }.onFailure { Log.w(TAG, "hook $className.onDestroy failed: ${it.message}") }
         }
     }
 
@@ -283,6 +330,8 @@ internal object TimUiHook {
         // 息屏/后台期间暂缓的会话列表刷新，回前台补一次。
         runCatching { TimBridge.onAppForeground() }
         runCatching { TimBridge.repostActiveNotifications() }
+        // 用户回到 TIM：阶梯唤醒链停止，后续交给正常前后台生命周期。
+        runCatching { MsfWakeHook.onAppForeground(activity) }
         // 冷启动：从通知点进来时 launcher intent 带会话 id（热启动走 hookNewIntent）。
         handleNavigationIntent(activity.intent)
     }
