@@ -46,8 +46,16 @@ emoji/`[表情名]`，表情图片仍通过 `setMessageData` 附加。这样手�
 
 表情名解析优先用 `FaceElement.faceText`；为空/`表情` 时直接调
 `QQSysFaceUtil.convertToLocal + getFaceDescription` 反查，避免 `loadSystemFaces()`
-的 order/ani 过滤漏项。超级表情再用 `timSuperEmojiInfo(serverId).desc` 兜底；
-`菜汪` 这类没有单一 emoji 的映射用组合文本（`🥬🐶`）。
+的 order/ani 过滤漏项。超级表情再用 `timSuperEmojiInfo(serverId).desc` 兜底。
+
+`QqFaceEmoji.composite` 优先于单 emoji，只影响通知/摘要显示，发送仍按
+serverId 还原真实表情。当前包含：菜汪 `🥬🐶`、摇花手 `💃👋`、自信学霸 `📚🤓`、
+硬撑 `😣💪`、给你一拳 `👊💥`、不是吧 `😮❓`、大怨种 `😩💢`、太好笑 `🤣😂`、
+太头秃 `😱👨‍🦲`、太气了 `😡💢`、略略略 `😝👅`、偷感 `🥷🤫`、崇拜 `🤩✨`、
+吃糖 `😋🍬`、头秃 `😩👨‍🦲`、饥饿 `🤤🍚`、智齿 `🦷😁`、摊手 `🤷‍♂️`、
+打脸 `🤦‍♂️`、摸头 `🤚😊`、牛气冲天 `🐮🚀`、摸鱼 `🐟💼`、摸锦鲤 `🐟🍀`、
+胖三斤 `🐷⚖️`、豹富 `🐆💰`、尊嘟假嘟 `🤔❓`、裂开 `🫠💔`、
+虎虎生威 `🐯💪`、大展宏兔 `🐰🚀`、牛啊 `🐮👍`。
 
 ### 2.2 主进程无 UI，但被推送/Job 冷启动
 

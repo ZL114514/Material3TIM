@@ -61,6 +61,43 @@ object QqFaceEmoji {
         "智齿" to "😁", "摊手" to "🤷", "打脸" to "🤦", "摸头" to "🤚",
     )
 
+    /**
+     * 没有单一 emoji 能准确表达的表情，用组合文本；只影响通知/摘要显示，
+     * 发送时仍按 serverId 还原真实表情。
+     */
+    val composite: Map<String, String> = mapOf(
+        "菜汪" to "🥬🐶",
+        "摇花手" to "💃👋",
+        "自信学霸" to "📚🤓",
+        "硬撑" to "😣💪",
+        "给你一拳" to "👊💥",
+        "不是吧" to "😮❓",
+        "大怨种" to "😩💢",
+        "太好笑" to "🤣😂",
+        "太头秃" to "😱👨‍🦲",
+        "太气了" to "😡💢",
+        "略略略" to "😝👅",
+        "偷感" to "🥷🤫",
+        "崇拜" to "🤩✨",
+        "吃糖" to "😋🍬",
+        "头秃" to "😩👨‍🦲",
+        "饥饿" to "🤤🍚",
+        "智齿" to "🦷😁",
+        "摊手" to "🤷‍♂️",
+        "打脸" to "🤦‍♂️",
+        "摸头" to "🤚😊",
+        "牛气冲天" to "🐮🚀",
+        "摸鱼" to "🐟💼",
+        "摸锦鲤" to "🐟🍀",
+        "胖三斤" to "🐷⚖️",
+        "豹富" to "🐆💰",
+        "尊嘟假嘟" to "🤔❓",
+        "裂开" to "🫠💔",
+        "虎虎生威" to "🐯💪",
+        "大展宏兔" to "🐰🚀",
+        "牛啊" to "🐮👍",
+    )
+
     // RemoteInput choice 只能带文本：用不可见零宽字符携带 serverId，点选后反查发送真超级表情。
     private const val MARK_START = "\u200B\u200C"
     private const val MARK_END = "\u200C\u200B"
@@ -139,6 +176,7 @@ object QqFaceEmoji {
     fun display(raw: String): String {
         val name = normalize(raw)
         if (name.isBlank()) return "[表情]"
-        return unicode[name] ?: superUnicode[name] ?: "[$name]"
+        // 组合文本优先于单 emoji；发送仍由 serverId/名字走真实表情。
+        return composite[name] ?: unicode[name] ?: superUnicode[name] ?: "[$name]"
     }
 }
