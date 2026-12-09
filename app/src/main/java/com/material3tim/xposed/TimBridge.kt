@@ -311,6 +311,61 @@ internal object TimBridge {
         }.onFailure { Log.w(TAG, "request video thumb failed: ${it.javaClass.simpleName} ${it.message}") }
     }
 
+    /**
+     * 请求图片缩略图下载（与 requestVideoThumb 同款参数）：pic missing（本地无任何缓存，
+     * 如 bot 发的表情包图片）时用。URL 直下（multimedia.nt.qq.com.cn/download?appid=1407）
+     * 没有 rkey 恒 404——TIM 没编进 rkey 通道，必须走内核（内部处理签名/缓存），
+     * 完成回调写入 downloadedImageThumbs，UI 轮询回填。
+     */
+    private fun requestPicThumb(chatId: String, msgId: Long, elementId: Long) {
+        // 每个静默 return 都留痕（probe 诊断：定位链路断点）
+        val service = msgService ?: run {
+            Log.w(TAG, "pic thumb abort: no msgService msg=$msgId")
+            return
+        }
+        val meta = chatMeta[chatId] ?: run {
+            Log.w(TAG, "pic thumb abort: no chatMeta chat=$chatId msg=$msgId")
+            return
+        }
+        val cl = hostClassLoader() ?: run {
+            Log.w(TAG, "pic thumb abort: no classloader msg=$msgId")
+            return
+        }
+        if (elementId == 0L) {
+            Log.w(TAG, "pic thumb abort: elementId=0 msg=$msgId")
+            return
+        }
+        val key = "pic:$msgId:$elementId"
+        if (!videoThumbRequested.add(key)) return
+        runCatching {
+            val method = service.javaClass.methods.firstOrNull {
+                it.name == "getRichMediaElement" && it.parameterCount == 1
+            } ?: run {
+                Log.w(TAG, "pic thumb abort: method not found msg=$msgId")
+                return@runCatching
+            }
+            val request = buildRichMediaElementGetReq(
+                cl,
+                peerUid = meta.peerUid,
+                chatType = meta.chatType,
+                msgId = msgId,
+                elementId = elementId,
+                downloadType = 2,
+                thumbSize = 0,
+                downSourceType = 1,
+                triggerType = 1,
+            ) ?: run {
+                Log.w(TAG, "pic thumb abort: req build failed msg=$msgId")
+                return@runCatching
+            }
+            mainHandler.post {
+                runCatching { method.invoke(service, request) }
+                    .onFailure { Log.w(TAG, "pic thumb invoke failed msg=$msgId ${it.javaClass.simpleName} ${it.message}") }
+                Log.i(TAG, "requested pic thumb: msg=$msgId elem=$elementId (downloadType=2)")
+            }
+        }.onFailure { Log.w(TAG, "request pic thumb failed: ${it.javaClass.simpleName} ${it.message}") }
+    }
+
     /** 构造 RichMediaElementGetReq（字段赋值版，便于区分缩略图/视频本体请求）。 */
     private fun buildRichMediaElementGetReq(
         cl: ClassLoader,
@@ -8015,6 +8070,16 @@ internal object TimBridge {
             )
         }
         val (described, parts) = describeElementsWithParts(elements, msgId)
+        probeDowngradeText(msgId, described, elements)
+        // probe：map 出口实况（每消息一次）——type/elementId/path 全打，定位
+        // 「图片 #170px」消息的真实形态与 pic thumb 触发条件为何不满足。
+        if (probeMapLogged.add(msgId)) {
+            Log.i(
+                TAG,
+                "probe: map msg=$msgId type=${described.type} elem=${described.elementId} " +
+                    "path=${described.imagePath?.take(70)} parts=${parts.size} md=${described.markdown.take(40)}",
+            )
+        }
         val replyInfo = extractReplyInfo(elements)
         val timeMillis = if (msgTime < 10_000_000_000L) msgTime * 1000L else msgTime
         val timeLabel = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(timeMillis))
@@ -8035,6 +8100,14 @@ internal object TimBridge {
         // 下载完成后 re-loadMessages 会带上路径，气泡即可播放。
         if (described.type == ChatMessageType.VOICE && described.mediaPath == null) {
             requestPttDownload(record, msgId, described.elementId)
+        }
+        // 图片无任何可用本地缓存（bot 表情包等）：触发内核缩略图下载（URL 直下无 rkey
+        // 恒 404）。imagePath 非空但文件不存在（占位假路径）也触发——pathUsable 实测为准。
+        if (described.type == ChatMessageType.IMAGE &&
+            !pathUsable(described.imagePath)
+        ) {
+            Log.w(TAG, "pic thumb trigger: msg=$msgId elem=${described.elementId} chat=$chatId")
+            requestPicThumb(chatId, msgId, described.elementId)
         }
         val message = ChatMessage(
             id = "tim_${msgId}",
@@ -8086,6 +8159,7 @@ internal object TimBridge {
             arkJumpUrl = described.arkJumpUrl,
             arkPrompt = described.arkPrompt,
             arkGroupNotice = described.arkGroupNotice,
+            markdown = described.markdown,
             redPacketBillNo = described.redPacketBillNo,
             redPacketAuthkey = described.redPacketAuthkey,
             redPacketChannel = described.redPacketChannel,
@@ -8152,6 +8226,8 @@ internal object TimBridge {
         val arkGroupNotice: Boolean = false,
         /** 通话记录：true=视频通话 */
         val callVideo: Boolean = false,
+        /** 机器人 Markdown 原文（MarkdownElement.content）：非空时 UI 走 Markdown 渲染。 */
+        val markdown: String = "",
         /** 超级表情：Lottie JSON / 静态兜底图本地路径。 */
         val superEmojiLottiePath: String? = null,
         val superEmojiImagePath: String? = null,
@@ -8470,6 +8546,89 @@ internal object TimBridge {
         return decoded
     }
 
+    // ------------------------------------------------------------------
+    // 「请到最新版QQ使用」埋点（probe:）——定位服务端降级文案的真实下发结构
+    // ------------------------------------------------------------------
+    // 某些动态卡片（实时下发的 lua 脚本）/小程序/机器人 markdown 在 TIM 内核侧拿不到
+    // 渲染实现时，会把气泡降级成这段文案。命中关键词时把该消息全部元素按 getter
+    // 反射 dump 两层（bytes/嵌套对象展开），拿到原始字段后才能针对性适配。
+    private val probeLoggedMsgs = ConcurrentHashMap.newKeySet<Long>()
+    private val probeMapLogged = ConcurrentHashMap.newKeySet<Long>()
+    private val probeLoggedApps = ConcurrentHashMap.newKeySet<String>()
+
+    private fun probeDowngradeText(msgId: Long, described: ElementInfo, elements: List<*>) {
+        val texts = listOf(described.content, described.arkTitle, described.arkDesc, described.arkPrompt)
+        val hit = texts.any {
+            it.contains("最新版") || it.contains("升级") || it.contains("暂不支持") || it.contains("请到")
+        }
+        if (!hit || !probeLoggedMsgs.add(msgId)) return
+        Log.w(
+            TAG,
+            "probe: downgrade text msg=$msgId type=${described.type} " +
+                "content=${described.content.take(200)} title=${described.arkTitle.take(120)} " +
+                "desc=${described.arkDesc.take(120)} prompt=${described.arkPrompt.take(120)}",
+        )
+        elements.forEachIndexed { i, el -> probeDumpObject("probe: msg=$msgId elem[$i]", el, 2) }
+    }
+
+    /** 反射 dump 对象全部无参 getter（两层；bytes 解 UTF-8，防刷屏截断）。 */
+    private fun probeDumpObject(tag: String, obj: Any?, depth: Int) {
+        if (obj == null || depth <= 0) return
+        val cls = obj.javaClass
+        val getters = cls.methods
+            .filter {
+                it.parameterCount == 0 && it.name.startsWith("get") &&
+                    it.name != "getClass" && !java.lang.reflect.Modifier.isStatic(it.modifiers)
+            }
+            .sortedBy { it.name }
+        val sb = StringBuilder("${cls.name} {")
+        for (m in getters) {
+            val v = runCatching { m.invoke(obj) }.getOrNull() ?: continue
+            val rendered = probeRenderValue(v, depth)
+            if (rendered != null) sb.append("\n  ").append(m.name).append('=').append(rendered)
+        }
+        sb.append("\n}")
+        Log.w(TAG, "$tag ${sb.toString().take(4000)}")
+    }
+
+    private fun probeRenderValue(v: Any, depth: Int): String? = when (v) {
+        is String -> v.take(300).ifBlank { null }
+        is ByteArray -> {
+            val text = runCatching { String(v, Charsets.UTF_8) }.getOrDefault("")
+            if (text.isBlank()) null else "bytes[${v.size}]=${text.take(600)}"
+        }
+        is Number, is Boolean -> v.toString()
+        is List<*> -> {
+            val items = v.take(3).mapNotNull { it?.let { probeRenderValue(it, depth - 1) } }
+            if (items.isEmpty()) null else "list[${v.size}]=[${items.joinToString(", ")}]"
+        }
+        is Map<*, *> -> {
+            val items = v.entries.take(6)
+                .mapNotNull { (k, value) -> value?.let { "$k=${probeRenderValue(it, depth - 1)}" } }
+            if (items.isEmpty()) null else "map[${v.size}]{${items.joinToString(", ")}}"
+        }
+        else -> {
+            if (depth <= 1) {
+                "<${v.javaClass.simpleName}>"
+            } else {
+                // 嵌套对象内联展开一层 getter（ArkElement.linkInfo 等关键数据都在子对象里）。
+                val inner = StringBuilder("<${v.javaClass.simpleName}>{")
+                v.javaClass.methods
+                    .filter {
+                        it.parameterCount == 0 && it.name.startsWith("get") &&
+                            it.name != "getClass" && !java.lang.reflect.Modifier.isStatic(it.modifiers)
+                    }
+                    .sortedBy { it.name }
+                    .forEach { m ->
+                        val iv = runCatching { m.invoke(v) }.getOrNull() ?: return@forEach
+                        val rendered = probeRenderValue(iv, depth - 1)
+                        if (rendered != null) inner.append(" ").append(m.name.removePrefix("get")).append('=').append(rendered)
+                    }
+                inner.append(" }").toString().take(1200)
+            }
+        }
+    }
+
     private fun describeArkElement(ark: Any, msgId: Long, elementId: Long): ElementInfo? {
         val rawData = when (val bytes = invokeGetter(ark, "getBytesData")) {
             is String -> bytes
@@ -8485,6 +8644,16 @@ internal object TimBridge {
             return null
         }
         val app = arkText(root, "app").ifBlank { arkText(root, "appid") }
+        // probe：lua 动态卡片/降级文案的线索——ArkElement 自身字段 dump（每 app 一次，
+        // 找 bytesData 之外的 luaServiceId/luaName 等下发字段）+ raw 含关键线索时打全量。
+        if (app.isNotBlank() && probeLoggedApps.add("elem:$app")) {
+            probeDumpObject("probe: ark element class msg=$msgId app=$app", ark, 2)
+        }
+        if (listOf("lua", "最新版", "升级", "暂不支持").any { rawData.contains(it, ignoreCase = true) } &&
+            probeLoggedMsgs.add(-elementId)
+        ) {
+            Log.w(TAG, "probe: ark raw hit msg=$msgId app=$app len=${rawData.length} raw=${rawData.take(4000)}")
+        }
         val arkView = arkText(root, "view")
         // 自己发送的聊天记录：TIM 侧是 com.tencent.multimsg/contact 的 ARK，统一映射成 CHAT_RECORD 卡片。
         val chatRecordInfo = runCatching {
@@ -9749,8 +9918,11 @@ internal object TimBridge {
             // 否则下拉加载的历史图片即使下载完成也一直显示占位。
             ?: downloadedImageThumbs[msgId]?.takeIf { pathUsable(it) }
             ?: downloadedImagePath(msgId)
+            // sourcePath 最终兜底必须校验文件存在（bot 表情包等未下载图片的 sourcePath
+            // 是指向不存在文件的路径串——只查 isNotBlank 会返回假路径，外层触发不了
+            // 内核缩略图下载，气泡永远占位）。
             ?: (pic?.let { invokeGetter(it, "getSourcePath") } as? String)
-                ?.takeIf { it.isNotBlank() }
+                ?.takeIf { pathUsable(it) }
         val width = (pic?.let { invokeGetter(it, "getPicWidth") } as? Number)?.toInt() ?: 0
         val height = (pic?.let { invokeGetter(it, "getPicHeight") } as? Number)?.toInt() ?: 0
         // picSubType：0 = 普通图片，1 = 表情图片（收藏表情 / 表情包图片）。
@@ -9864,6 +10036,8 @@ internal object TimBridge {
     ): Pair<ElementInfo, List<ChatPart>> {
         val parts = ArrayList<ChatPart>()
         val textBuffer = StringBuilder()
+        // bot markdown 原文暂存（md+pic 混排时 primary 的 markdown 字段）。
+        var markdownRaw = ""
         fun flushText() {
             if (textBuffer.isNotEmpty()) {
                 parts.add(ChatPart(kind = ChatPartKind.TEXT, text = textBuffer.toString()))
@@ -9964,6 +10138,24 @@ internal object TimBridge {
                         ?.let { parts.add(it) }
                 }
                 ELEMENT_TYPE_REPLY -> Unit // 引用元素不参与正文
+                ELEMENT_TYPE_MARKDOWN -> {
+                    // bot markdown 进 parts 流程（不降级单元素路径）：md+pic 混排消息
+                    //（如「随机表情包」）走 describeElements 会在 markdown 就 return，
+                    // PicElement 永远不被解析、图片凭空消失。
+                    val md = invokeGetter(element, "getMarkdownElement")
+                    val raw = (md?.let { invokeGetter(it, "getContent") } as? String).orEmpty()
+                    // 协议头剥离（与 describeElements 同款）。
+                    val headerless = raw.replace(
+                        Regex("^\\s*\\[\\]\\([^)]*\\)\\s*\\n?"),
+                        "",
+                    )
+                    if (headerless.isNotBlank()) markdownRaw = headerless
+                    val plain = headerless
+                        .replace(Regex("```[\\s\\S]*?```"), "")
+                        .replace(Regex("[#>*_`~]"), "")
+                        .trim()
+                    if (plain.isNotBlank()) textBuffer.append(plain)
+                }
                 else -> return describeElements(elements, msgId) to emptyList()
             }
         }
@@ -9974,7 +10166,11 @@ internal object TimBridge {
             val part = parts[0]
             if (part.isSystemFace) return describeElements(elements, msgId) to emptyList()
             return when (part.kind) {
-                ChatPartKind.TEXT -> ElementInfo(ChatMessageType.TEXT, part.text)
+                ChatPartKind.TEXT -> ElementInfo(
+                    ChatMessageType.TEXT,
+                    part.text,
+                    markdown = markdownRaw,
+                )
                 ChatPartKind.IMAGE -> ElementInfo(
                     type = ChatMessageType.IMAGE,
                     content = if (part.emojiImage) "[表情]" else "[图片]",
@@ -9983,6 +10179,9 @@ internal object TimBridge {
                     imageHeight = part.imageHeight,
                     emojiImage = part.emojiImage,
                     mediaPath = part.imagePath,
+                    // elementId 必传：外层用它触发内核缩略图下载（漏传=0 → 请求被静默跳过，
+                    // bot 表情包永远占位）。
+                    elementId = part.elementId,
                 )
             } to emptyList()
         }
@@ -10002,6 +10201,7 @@ internal object TimBridge {
                 ChatMessageType.TEXT
             },
             content = textContent,
+            markdown = markdownRaw,
             imagePath = firstImage?.imagePath,
             imageWidth = firstImage?.imageWidth ?: 0,
             imageHeight = firstImage?.imageHeight ?: 0,
@@ -10064,6 +10264,20 @@ internal object TimBridge {
                 ELEMENT_TYPE_TEXT -> {
                     val text = invokeGetter(element, "getTextElement")
                     val content = text?.let { invokeGetter(it, "getContent") as? String }
+                    // probe：裸 TEXT 里塞 markdown/图片语法/percent 转义也抓样本
+                    // （image 与 %78%22 之类未解码内容的消息形态待定位）。
+                    if (!content.isNullOrBlank() && content.length > 4 && probeLoggedMsgs.add(-msgId)) {
+                        val mdHits = listOf("```", "## ", "**", "](").count { content.contains(it) }
+                        val pctHits = Regex("%[0-9A-Fa-f]{2}").findAll(content).take(4).count()
+                        val imgHits = listOf("<img", "![", "image", "图片").count {
+                            content.contains(it, ignoreCase = true)
+                        }
+                        // 「[图片 #170px](url)」这类中文 alt 链接也是 bot md 残留形态
+                        val sizeTag = Regex("#\\d+px").containsMatchIn(content)
+                        if (mdHits >= 2 || pctHits >= 3 || imgHits >= 1 || sizeTag) {
+                            Log.w(TAG, "probe: text md raw msg=$msgId raw=${content.take(3000)}")
+                        }
+                    }
                     if (!content.isNullOrBlank()) {
                         // NT 内核会把「@某人 + 正文」拆成多个 TextElement（@x 一个、正文一个），
                         // 这里把后续连续的文本/表情元素合并回一条，避免只显示 @ 而丢掉正文。
@@ -10299,12 +10513,27 @@ internal object TimBridge {
                     // Bot/机器人 Markdown 消息：按纯文本展示（去掉常见 Markdown 标记）。
                     val md = invokeGetter(element, "getMarkdownElement")
                     val raw = (md?.let { invokeGetter(it, "getContent") } as? String).orEmpty()
-                    val plain = raw
+                    if (raw.isNotBlank() && probeLoggedMsgs.add(-msgId)) {
+                        Log.w(TAG, "probe: markdown raw msg=$msgId len=${raw.length} raw=${raw.take(2000)}")
+                        probeDumpObject("probe: markdown element msg=$msgId", md, 2)
+                    }
+                    // 官方协议头（首段空链接 + percent 编码 JSON，如 [](%7B%22version%22%3A2%7D)）：
+                    // 官方客户端渲染/预览时剥掉，不剥会显示整串转义。plain 与 markdown 同源。
+                    // 注意：协议头 JSON 里的数字（如 {"version":2} 的 2）是裸字符不是 %XX，
+                    // 不能按「括号内全是 %XX 序列」匹配——空文本链接 [](...) + 首部锚定即可。
+                    val mdProtocolHeader = Regex("^\\s*\\[\\]\\([^)]*\\)\\s*\\n?")
+                    val headerless = raw.replace(mdProtocolHeader, "")
+                    val plain = headerless
                         .replace(Regex("```[\\s\\S]*?```"), "")
                         .replace(Regex("[#>*_`~]"), "")
                         .trim()
                     if (plain.isNotBlank()) {
-                        return ElementInfo(ChatMessageType.TEXT, plain.take(2000))
+                        // content=去标记纯文本（会话列表预览/兜底），markdown=原文（气泡渲染）。
+                        return ElementInfo(
+                            ChatMessageType.TEXT,
+                            plain.take(2000),
+                            markdown = headerless.take(8000),
+                        )
                     }
                 }
 
@@ -10432,12 +10661,10 @@ internal object TimBridge {
                     val elementType = (invokeGetter(element, "getElementType") as? Number)?.toInt()
                     if (elementType != null && elementType !in unknownElementLogged) {
                         unknownElementLogged.add(elementType)
-                        // 打印完整 MsgElement（含所有子元素字段），便于后续按真实类型补齐适配。
-                        Log.w(
-                            TAG,
-                            "unsupported msg element type=$elementType msg=$msgId " +
-                                "dump=${runCatching { element.toString() }.getOrDefault("").take(600)}",
-                        )
+                        // 打印完整 MsgElement（含所有子元素字段），便于后续按真实类型补齐适配；
+                        // element.toString() 对 NT 类常只是引用地址，改用 getter 结构化 dump。
+                        Log.w(TAG, "unsupported msg element type=$elementType msg=$msgId")
+                        probeDumpObject("probe: unsupported elem type=$elementType msg=$msgId", element, 2)
                     }
                     // 少见元素至少给一个可读占位，避免整条消息只显示「[消息]」。
                     val readable = listOf(

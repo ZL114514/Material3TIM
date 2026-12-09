@@ -1523,9 +1523,29 @@ private fun ChatDetailContent(
             Log.d("Material3Tim", "ime: chat detail keyed chat=${chat.id}")
         }
         val chatListScrollState = remember { ChatListScrollState() }
+        // bot markdown 内联命令（官方 QQ 语义）：enter=false 填入输入框，enter=true 填入并
+        // 自动发送。群聊自动前置 @bot（at 元素带真实 uid 才能唤醒）；填入即聚焦拉起 IME。
+        val onInlineCmd: (String, Boolean, ChatMessage) -> Unit = { command, autoSend, msg ->
+            val botAt = if (chat.isGroup && msg.senderUid.isNotBlank()) {
+                AtTarget(
+                    display = "@" + msg.senderName.ifBlank { msg.senderUin.ifBlank { "机器人" } },
+                    uid = msg.senderUid,
+                )
+            } else {
+                null
+            }
+            composer.setInlineCommand(botAt, command)
+            // IME 唤醒由输入栏消费 pendingImeWake（聚焦 + show 阶梯）；键盘拉不起来
+            // （无 IME 兼容）时语音按钮由 forcedHide 动画接管（ChatInputBarMaterial）。
+            if (autoSend) {
+                onSend(composer.text)
+                composer.clearText()
+            }
+        }
         CompositionLocalProvider(
             LocalChatListScrollState provides chatListScrollState,
             LocalChatDataLineKind provides chat.dataLineKind,
+            com.material3tim.ui.component.markdown.LocalMarkdownInlineCmd provides onInlineCmd,
         ) {
         when (LocalUiMode.current) {
             UiMode.Miuix -> ChatDetailMiuix(

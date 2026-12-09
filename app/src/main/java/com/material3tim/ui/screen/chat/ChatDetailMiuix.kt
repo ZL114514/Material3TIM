@@ -10,6 +10,7 @@ import android.util.Log
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.scaleOut
@@ -26,6 +27,10 @@ import androidx.compose.foundation.layout.offset
 import java.io.File
 
 import com.material3tim.ui.component.AnimatedOrStaticImage
+import com.material3tim.ui.component.markdown.LocalMarkdownInlineCmd
+import com.material3tim.ui.component.markdown.inlineCmdSender
+import com.material3tim.ui.component.markdown.MarkdownColors
+import com.material3tim.ui.component.markdown.MarkdownText
 import com.material3tim.ui.component.rememberLocalImage
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.Image
@@ -641,7 +646,7 @@ internal fun ChatDetailMiuix(
             // 关闭面板且打开前键盘是展开的：重新聚焦输入框并弹回键盘。
             // 键盘即将回来：保留快照钉住占位，insets 回来后无缝交接。
             imeWasVisibleBeforePanel = false
-            runCatching { chatInputFocusRequester.requestFocus() }
+            chatInputFocusRequester.requestFocus()
             imeController.requestShow("panel-closed")
         } else {
             // 纯关闭（无键盘恢复）：清快照，输入区随面板收起平滑落回。
@@ -1504,18 +1509,97 @@ private fun TextBubbleMiuix(
     ) {
         val context = androidx.compose.ui.platform.LocalContext.current
         val uriHandler = remember(context) { openLinkHandler(context) }
+        val navigator = com.material3tim.ui.navigation3.LocalNavigator.current
         androidx.compose.runtime.CompositionLocalProvider(
             androidx.compose.ui.platform.LocalUriHandler provides uriHandler,
         ) {
-            Text(
-                // 自己气泡背景是 primary，链接再用 primary 会看不见：改用内容色 + 下划线。
-                text = linkifyContent(
-                    message.content,
-                    if (message.isMe) content else colorScheme.primary,
-                ),
-                fontSize = 15.sp,
-                color = content,
-            )
+            if (message.markdown.isNotBlank()) {
+                // 机器人 Markdown：块级排版（标题/列表/代码块/引用），链接复用本气泡的 UriHandler。
+                MarkdownText(
+                    markdown = message.markdown,
+                    colors = MarkdownColors(
+                        // 自己气泡背景是 primary，链接再用 primary 会看不见：改用内容色。
+                        link = if (message.isMe) content else colorScheme.primary,
+                        buttonBackground = colorScheme.primary.copy(alpha = 0.10f),
+                        codeText = content,
+                        // 代码块背景：实色 + 深一档容器色，与气泡区分明显。
+                        codeBackground = colorScheme.surface,
+                        codeString = Color(0xFF4E9A51),
+                        codeNumber = Color(0xFF0B8A8B),
+                        codeComment = colorScheme.onSurfaceVariantSummary,
+                        quoteBar = colorScheme.primary.copy(alpha = 0.45f),
+                        divider = content.copy(alpha = 0.25f),
+                        heading = content,
+                    ),
+                    bodyStyle = androidx.compose.ui.text.TextStyle(
+                        fontSize = 15.sp,
+                        color = content,
+                    ),
+                    onText = { text, style, modifier ->
+                        Text(text = text, style = style, modifier = modifier)
+                    },
+                    onButton = { label, onInvoke ->
+                        // bot 内联命令：胶囊按钮（Miuix 风格）
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(colorScheme.primary.copy(alpha = 0.10f))
+                                .clickable(onClick = onInvoke)
+                                .padding(horizontal = 16.dp, vertical = 6.dp),
+                        ) {
+                            Text(text = label, fontSize = 14.sp, color = colorScheme.primary)
+                        }
+                    },
+                    onInlineCommand = inlineCmdSender(message),
+                    onImage = { bmp, w, h, _, localPath ->
+                        if (bmp != null) {
+                            androidx.compose.foundation.Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = null,
+                                modifier = Modifier
+                                    .width(if (w > 0) w.dp else 200.dp)
+                                    .then(
+                                        if (h > 0) Modifier.height(h.dp)
+                                        else Modifier.aspectRatio(bmp.width.toFloat() / bmp.height),
+                                    )
+                                    .clip(ChatMiuixBubbleShape)
+                                    // 点击进图片预览（与普通图片气泡同款 Route.ChatImage）。
+                                    .clickable {
+                                        localPath?.let {
+                                            navigator.push(
+                                                    Route.ChatImage(
+                                                        imagePath = it,
+                                                        chatId = message.chatId,
+                                                        msgId = message.msgId,
+                                                        elementId = 0L,
+                                                    ),
+                                                )
+                                        }
+                                    },
+                            )
+                        } else {
+                            // 下载中/失败占位：尺寸标记或 120dp 灰框
+                            Box(
+                                modifier = Modifier
+                                    .width(if (w > 0) w.dp else 200.dp)
+                                    .height(if (h > 0) h.dp else 120.dp)
+                                    .clip(ChatMiuixBubbleShape)
+                                    .background(colorScheme.surface.copy(alpha = 0.6f)),
+                            )
+                        }
+                    },
+                )
+            } else {
+                Text(
+                    // 自己气泡背景是 primary，链接再用 primary 会看不见：改用内容色 + 下划线。
+                    text = linkifyContent(
+                        message.content,
+                        if (message.isMe) content else colorScheme.primary,
+                    ),
+                    fontSize = 15.sp,
+                    color = content,
+                )
+            }
         }
     }
 }
@@ -2334,6 +2418,20 @@ private fun ChatInputBarMiuix(
     val keyboardController = LocalSoftwareKeyboardController.current
     // 输入框聚焦态：down 重请求键盘的门槛（仅「已聚焦但键盘被系统收起」才请求）。
     var inputFocused by remember { mutableStateOf(false) }
+
+    // bot 内联命令填入（pendingImeWake）：聚焦拉起 IME 进入编辑态；已聚焦时
+    // requestFocus 不触发 focus 事件，350ms 后键盘仍未起则显式 requestShow 兜底
+    // （无 IME/宿主异常场景由 forcedHide 动画接管语音按钮，不闪变）。
+    androidx.compose.runtime.LaunchedEffect(composer.pendingImeWake) {
+        if (composer.pendingImeWake) {
+            composer.consumePendingImeWake()
+            inputFocusRequester?.let { req -> runCatching { req.requestFocus() } }
+            kotlinx.coroutines.delay(350)
+            if (!imeController.isImeVisibleNow()) {
+                imeController.requestShow("inlineCmd")
+            }
+        }
+    }
     val attachOpen = composer.panel == ChatPanel.Attach
     val emojiOpen = composer.panel == ChatPanel.Emoji
     // 玻璃输入框/按钮是输入区默认形态（不随设置里的顶栏风格开关变化）：
@@ -2664,8 +2762,18 @@ private fun ArkCardBubbleMiuix(
             if (message.arkGroupNotice) {
                 // 群公告 ARK 卡片：进入本群群公告页，不按外部链接打开。
                 onArkGroupNoticeClick(message)
+            } else if (jumpUrl.isNotBlank() && message.arkApp == "com.tencent.miniapp.lua" &&
+                com.material3tim.ui.util.ExternalLink.openInQq(context, jumpUrl)
+            ) {
+                // 微信互通小程序（lua）：TIM 没有 lua 运行时，交给完整版 QQ
+                // 打开（本机装了 QQ 时用它的 runtime 拉起；未登录进登录页）。
             } else if (jumpUrl.isNotBlank()) {
-                com.material3tim.ui.util.ExternalLink.open(context, jumpUrl)
+                // 没装 QQ：外部浏览器打开中转页（TIM 容器只会显示降级文案）。
+                com.material3tim.ui.util.ExternalLink.open(
+                    context,
+                    jumpUrl,
+                    forceExternal = message.arkApp == "com.tencent.miniapp.lua",
+                )
             }
         },
         showIndication = clickable,

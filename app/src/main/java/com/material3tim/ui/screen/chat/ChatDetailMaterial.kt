@@ -36,6 +36,10 @@ import androidx.compose.foundation.layout.offset
 import java.io.File
 
 import com.material3tim.ui.component.AnimatedOrStaticImage
+import com.material3tim.ui.component.markdown.LocalMarkdownInlineCmd
+import com.material3tim.ui.component.markdown.inlineCmdSender
+import com.material3tim.ui.component.markdown.MarkdownColors
+import com.material3tim.ui.component.markdown.MarkdownText
 import com.material3tim.ui.component.rememberLocalImage
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -166,6 +170,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.Matrix
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
@@ -1542,17 +1547,99 @@ private fun TextBubbleMaterial(
     ) {
         val context = androidx.compose.ui.platform.LocalContext.current
         val uriHandler = remember(context) { openLinkHandler(context) }
+        val navigator = LocalNavigator.current
         androidx.compose.runtime.CompositionLocalProvider(
             androidx.compose.ui.platform.LocalUriHandler provides uriHandler,
         ) {
-            Text(
-                text = linkifyContent(
-                    message.content,
-                    if (message.isMe) content else MaterialTheme.colorScheme.primary,
-                ),
-                style = MaterialTheme.typography.bodyLarge,
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-            )
+            if (message.markdown.isNotBlank()) {
+                // 机器人 Markdown：块级排版（标题/列表/代码块/引用），链接复用本气泡的 UriHandler。
+                MarkdownText(
+                    markdown = message.markdown,
+                    colors = MarkdownColors(
+                        link = if (message.isMe) content else MaterialTheme.colorScheme.primary,
+                        buttonBackground = MaterialTheme.colorScheme.primary.copy(alpha = 0.10f),
+                        codeText = content,
+                        // 代码块背景：实色（不再半透明）+ 深一档容器色，与气泡区分明显。
+                        codeBackground = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        codeString = Color(0xFF4E9A51),
+                        codeNumber = Color(0xFF0B8A8B),
+                        codeComment = MaterialTheme.colorScheme.onSurfaceVariant,
+                        quoteBar = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+                        divider = content.copy(alpha = 0.25f),
+                        heading = content,
+                    ),
+                    bodyStyle = MaterialTheme.typography.bodyLarge.copy(color = content),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                    onText = { text, style, modifier ->
+                        Text(text = text, style = style, modifier = modifier)
+                    },
+                    onButton = { label, onInvoke ->
+                        // bot 内联命令：官方同款胶囊按钮（点击填入输入框 / enter 时自动发送）
+                        Surface(
+                            onClick = onInvoke,
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.10f),
+                            contentColor = MaterialTheme.colorScheme.primary,
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelLarge,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                            )
+                        }
+                    },
+                    onInlineCommand = inlineCmdSender(message),
+                    onImage = { bmp, w, h, _, localPath ->
+                        if (bmp != null) {
+                            androidx.compose.foundation.Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = null,
+                                modifier = Modifier
+                                    .width(if (w > 0) w.dp else 200.dp)
+                                    .then(
+                                        if (h > 0) Modifier.height(h.dp)
+                                        else Modifier.aspectRatio(bmp.width.toFloat() / bmp.height),
+                                    )
+                                    .clip(RoundedCornerShape(8.dp))
+                                    // 点击进图片预览（与普通图片气泡同款 Route.ChatImage）。
+                                    .clickable {
+                                        localPath?.let {
+                                            navigator.push(
+                                                    Route.ChatImage(
+                                                        imagePath = it,
+                                                        chatId = message.chatId,
+                                                        msgId = message.msgId,
+                                                        elementId = 0L,
+                                                    ),
+                                                )
+                                        }
+                                    },
+                            )
+                        } else {
+                            // 下载中/失败占位：尺寸标记或 120dp 灰框
+                            Box(
+                                modifier = Modifier
+                                    .width(if (w > 0) w.dp else 200.dp)
+                                    .height(if (h > 0) h.dp else 120.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(
+                                        MaterialTheme.colorScheme.surfaceContainerHighest
+                                            .copy(alpha = 0.6f),
+                                    ),
+                            )
+                        }
+                    },
+                )
+            } else {
+                Text(
+                    text = linkifyContent(
+                        message.content,
+                        if (message.isMe) content else MaterialTheme.colorScheme.primary,
+                    ),
+                    style = MaterialTheme.typography.bodyLarge,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                )
+            }
         }
     }
 }
@@ -2399,13 +2486,35 @@ private fun ChatInputBarMaterial(
     val emojiOpen = composer.panel == ChatPanel.Emoji
     // 输入框聚焦态：聚焦后语音按钮收进输入框左端（向左收起的动画）。
     var inputFocused by remember { mutableStateOf(false) }
+
+    // bot 内联命令填入（pendingImeWake）：聚焦拉起 IME 进入编辑态；已聚焦时
+    // requestFocus 不触发 focus 事件，350ms 后键盘仍未起则显式 requestShow 兜底
+    // （无 IME/宿主异常场景由 forcedHide 动画接管语音按钮，不闪变）。
+    androidx.compose.runtime.LaunchedEffect(composer.pendingImeWake) {
+        if (composer.pendingImeWake) {
+            composer.consumePendingImeWake()
+            inputFocusRequester?.let { req -> runCatching { req.requestFocus() } }
+            kotlinx.coroutines.delay(350)
+            if (!imeController.isImeVisibleNow()) {
+                imeController.requestShow("inlineCmd")
+            }
+        }
+    }
     // 语音显隐：
     // - 面板（表情/附件）占据键盘位时一律隐藏——点开面板后键盘随即收起，没必要露出语音；
-    // - 聚焦即隐藏，但「键盘已收起且文本为空」时恢复——发送后键盘被系统收起
-    //   但焦点残留的坏状态，语音按钮不该一直藏着。
-    // 麦克风收展与键盘位进度硬同步；聚焦且文本非空（发送后键盘被系统收起但焦点
-    // 残留的坏状态）时强制保持隐藏。
-    val micHide = if (inputFocused && composer.text.isNotEmpty()) 1f else micHideFraction()
+    // - 键盘跟动分量：micHideFraction() 与键盘位逐帧硬同步（不做任何动画/平滑）。
+    // - 强制分量（animateFloatAsState，150ms）：聚焦且文本非空且【键盘不在场】——
+    //   历史上这是布尔跳变（0→1 瞬间收 = 填入命令后点输入框时语音按钮闪现消失的根因）；
+    //   键盘在场时强制分量必须为 0（走键盘位跟动，不破坏「绝对的跟着 ime 走」），
+    //   只有键盘拉不起来（无 IME 兼容/坏状态残留）时才用动画接管收起。
+    //   ime 在场判断用 keyboardHeight（与键盘位同源的真值，insets 可观察）。
+    val imePresent = keyboardHeight.value > 0.dp
+    val forcedHide by androidx.compose.animation.core.animateFloatAsState(
+        targetValue = if (inputFocused && composer.text.isNotEmpty() && !imePresent) 1f else 0f,
+        animationSpec = tween(150, easing = androidx.compose.animation.core.FastOutSlowInEasing),
+        label = "micForcedHide",
+    )
+    val micHide = maxOf(micHideFraction(), forcedHide)
     // 固定行高：按布局行数决定输入框高度（1/2/3/4 行各自固定），不随中英文字形高度变化。
     var lineCount by remember { mutableStateOf(1) }
     val submit: () -> Unit = {
@@ -2886,8 +2995,18 @@ private fun ArkCardBubbleMaterial(
                         if (message.arkGroupNotice) {
                             // 群公告 ARK 卡片：进入本群群公告页，不按外部链接打开。
                             onArkGroupNoticeClick(message)
+                        } else if (message.arkApp == "com.tencent.miniapp.lua" &&
+                            com.material3tim.ui.util.ExternalLink.openInQq(context, jumpUrl)
+                        ) {
+                            // 微信互通小程序（lua）：TIM 没有 lua 运行时，交给完整版 QQ
+                            // 打开（本机装了 QQ 时用它的 runtime 拉起；未登录进登录页）。
                         } else {
-                            com.material3tim.ui.util.ExternalLink.open(context, jumpUrl)
+                            // 没装 QQ：外部浏览器打开中转页（TIM 容器只会显示降级文案）。
+                            com.material3tim.ui.util.ExternalLink.open(
+                                context,
+                                jumpUrl,
+                                forceExternal = message.arkApp == "com.tencent.miniapp.lua",
+                            )
                         }
                     }
                 } else {
