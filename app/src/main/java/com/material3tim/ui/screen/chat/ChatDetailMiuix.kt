@@ -100,11 +100,16 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.content.ReceiveContentListener
+import androidx.compose.foundation.content.contentReceiver
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.appendInlineContent
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.KeyboardActionHandler
+import androidx.compose.foundation.text.input.TextFieldDecorator
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material.icons.filled.Call
@@ -1140,6 +1145,9 @@ internal fun ChatDetailMiuix(
                                 onStartVoiceRecord = onStartVoiceRecord,
                                 onClipboardImagePaste = onClipboardImagePaste,
                                 mediaDragHover = mediaDragHover,
+                                onImeImageCommit = { uri ->
+                                    onExternalContent(listOf(uri), null)
+                                },
                             )
                         },
                         panel = {
@@ -2756,6 +2764,8 @@ private fun ChatInputBarMiuix(
     onClipboardImagePaste: () -> Boolean = { false },
     /** 拖放悬停：输入胶囊高亮提示「可放到这」。 */
     mediaDragHover: Boolean = false,
+    /** IME commitContent（Gboard 剪贴板图片等）：仅新版 state 文本框支持，图片转待发条。 */
+    onImeImageCommit: (android.net.Uri) -> Unit = {},
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
@@ -2790,6 +2800,17 @@ private fun ChatInputBarMiuix(
             kotlinx.coroutines.delay(350)
             if (!imeController.isImeVisibleNow()) {
                 imeController.requestShow("inlineCmd")
+            }
+        }
+    }
+
+    // state 版文本框没有 onValueChange：观察文本变化做 @ 面板开合；刚唤起时收键盘
+    // + 清焦点（避免「focused 但 IME 已关」坏状态，同 Material 版本）。
+    LaunchedEffect(composer, isGroup) {
+        snapshotFlow { composer.textFieldState.text.toString() }.collect { newText ->
+            if (composer.onUserTextObserved(newText, isGroup)) {
+                keyboardController?.hide()
+                focusManager.clearFocus()
             }
         }
     }
@@ -2877,22 +2898,27 @@ private fun ChatInputBarMiuix(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             BasicTextField(
-                value = composer.textValue,
-                onValueChange = { newValue ->
-                    // 输入 @ 唤起成员面板前先收起键盘（同 Material 版本）。
-                    val willOpenAt = isGroup &&
-                        (newValue.text.endsWith("@") || newValue.text.endsWith("＠")) &&
-                        newValue.text.length > composer.text.length
-                    if (willOpenAt) {
-                        // 保留 hide；同时清焦点，避免「focused 但 IME 已关」的坏状态
-                        // （系统 HIDE_SAME_WINDOW_FOCUSED_WITHOUT_EDITOR 后不再有 onRequestShow）。
-                        keyboardController?.hide()
-                        focusManager.clearFocus()
-                    }
-                    composer.onValueChange(newValue, isGroup)
-                },
+                state = composer.textFieldState,
                 modifier = Modifier
                     .weight(1f)
+                    // IME commitContent 通道（Gboard 剪贴板图片等）：图片转待发条并消费，
+                    // 其余原样返回（commit 返回 false，行为与无接收器时一致）。
+                    .contentReceiver(
+                        ReceiveContentListener { content ->
+                            val clipData = content.clipEntry.clipData
+                            if (clipData != null &&
+                                clipData.description.hasMimeType("image/*")
+                            ) {
+                                (0 until clipData.itemCount)
+                                    .map { clipData.getItemAt(it).uri }
+                                    .firstOrNull { it != null }
+                                    ?.let(onImeImageCommit)
+                                null
+                            } else {
+                                content
+                            }
+                        },
+                    )
                     .padding(vertical = 10.dp)
                     // 「已聚焦但键盘被系统收起」时按下重新请求键盘。
                     // 只在已聚焦时请求：未聚焦的按住（拖动/长按）不该在 down 就拉起
@@ -2942,12 +2968,18 @@ private fun ChatInputBarMiuix(
                     },
                 // 显式 lineHeight：保证空态占位符与有文本时的输入框高度一致。
                 textStyle = TextStyle(fontSize = 15.sp, lineHeight = 20.sp, color = colorScheme.onSurface),
-                onTextLayout = { lineCount = it.lineCount },
+                onTextLayout = { getResult ->
+                    val layout = getResult()
+                    if (layout != null) lineCount = layout.lineCount
+                },
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(onSend = { submit() }),
-                maxLines = 4,
+                onKeyboardAction = KeyboardActionHandler { submit() },
+                lineLimits = TextFieldLineLimits.MultiLine(
+                    minHeightInLines = 1,
+                    maxHeightInLines = 4,
+                ),
                 cursorBrush = SolidColor(colorScheme.primary),
-                decorationBox = { innerTextField ->
+                decorator = TextFieldDecorator { innerTextField ->
                     if (composer.text.isEmpty()) {
                         Text(
                             text = stringResource(R.string.chat_input_hint),

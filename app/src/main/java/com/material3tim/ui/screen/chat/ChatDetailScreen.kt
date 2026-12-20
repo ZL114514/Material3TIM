@@ -1247,6 +1247,7 @@ private fun ChatDetailContent(
     val onExternalContent: (List<Uri>, String?) -> Unit = { uris, text ->
         when {
             uris.isNotEmpty() -> scope.launch {
+                var stagedImages = 0
                 uris.forEachIndexed { index, uri ->
                     val (mime, displayName) = withContext(Dispatchers.IO) {
                         val type = runCatching { context.contentResolver.getType(uri) }
@@ -1257,15 +1258,30 @@ private fun ChatDetailContent(
                     when {
                         mime.startsWith("video/") || isVideoDisplayName(displayName) ->
                             copyAndSendPickedVideo(uri, index, mime)
-                        mime.startsWith("image/") ->
+                        mime.startsWith("image/") -> {
                             copyAndStagePickedImage(uri, "image_${System.nanoTime()}_$index.jpg")
+                            stagedImages++
+                        }
                         else -> handlePickedFile(uri)
                     }
+                }
+                // 接收成功提示：图片进待发条（文件/视频直接发，气泡即反馈）。
+                if (stagedImages > 0) {
+                    android.widget.Toast.makeText(
+                        context,
+                        context.getString(R.string.chat_drop_image_staged, stagedImages),
+                        android.widget.Toast.LENGTH_SHORT,
+                    ).show()
                 }
             }
             !text.isNullOrBlank() -> {
                 // 拖入纯文本：追加进输入框（跨应用拖字、浏览器选中拖入）。
                 composer.onTextChange(composer.text + text)
+                android.widget.Toast.makeText(
+                    context,
+                    context.getString(R.string.chat_drop_text_filled),
+                    android.widget.Toast.LENGTH_SHORT,
+                ).show()
             }
         }
     }

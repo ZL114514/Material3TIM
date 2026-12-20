@@ -110,11 +110,18 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import android.net.Uri
+import androidx.compose.foundation.content.ReceiveContentListener
+import androidx.compose.foundation.content.TransferableContent
+import androidx.compose.foundation.content.contentReceiver
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.appendInlineContent
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.KeyboardActionHandler
+import androidx.compose.foundation.text.input.TextFieldDecorator
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material3.Icon
@@ -988,6 +995,9 @@ internal fun ChatDetailMaterial(
                                     onStartVoiceRecord = onStartVoiceRecord,
                                     onClipboardImagePaste = onClipboardImagePaste,
                                     mediaDragHover = mediaDragHover,
+                                    onImeImageCommit = { uri ->
+                                        onExternalContent(listOf(uri), null)
+                                    },
                                 )
                             },
                             panel = {
@@ -2793,6 +2803,8 @@ private fun ChatInputBarMaterial(
     onClipboardImagePaste: () -> Boolean = { false },
     /** 拖放悬停：输入胶囊高亮提示「可放到这」。 */
     mediaDragHover: Boolean = false,
+    /** IME commitContent（Gboard 剪贴板图片等）：仅新版 state 文本框支持，图片转待发条。 */
+    onImeImageCommit: (Uri) -> Unit = {},
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val context = LocalContext.current
@@ -2834,6 +2846,19 @@ private fun ChatInputBarMaterial(
         }
     }
 
+    // state 版文本框没有 onValueChange：观察文本变化做 @ 面板开合；刚唤起时收键盘
+    // （避免 ModalBottomSheet Dialog 抢焦点时 IME 闪烁；只 hide 不清焦点会进入
+    // 「focused 但 IME 已关」坏状态，之后点击输入框无 focus 变化就不会重新请求 IME）。
+    LaunchedEffect(composer, isGroup) {
+        snapshotFlow { composer.textFieldState.text.toString() }.collect { newText ->
+            if (composer.onUserTextObserved(newText, isGroup)) {
+                keyboardController?.hide()
+                focusManager.clearFocus()
+                imeController.hideIme("panel")
+            }
+        }
+    }
+
     // 长按工具栏拦截：剪贴板含图片时「粘贴」= 图片进待发条（见 ImagePasteTextToolbar）。
     val platformTextToolbar = androidx.compose.ui.platform.LocalTextToolbar.current
     val imagePasteToolbar = androidx.compose.runtime.remember(platformTextToolbar, onClipboardImagePaste) {
@@ -2863,7 +2888,7 @@ private fun ChatInputBarMaterial(
                 // 多行每行增量 = 字体盒高（textStyle lineHeight=Unspecified 后 ≈18.75dp），见 textStyle 注释。
                 .height(56.dp + ((lineCount.coerceIn(1, 4) - 1) * 18.75).dp),
             shape = RoundedCornerShape(28.dp),
-            color = colorScheme.surfaceContainerHighest,
+            color = if (mediaDragHover) colorScheme.primaryContainer else colorScheme.surfaceContainerHighest,
             contentColor = colorScheme.onSurface,
         ) {
             Row(
@@ -2895,25 +2920,27 @@ private fun ChatInputBarMaterial(
                     }
                 }
                 BasicTextField(
-                    value = composer.textValue,
-                    onValueChange = { newValue ->
-                        // 输入 @ 唤起成员面板前先收起键盘：避免 ModalBottomSheet Dialog
-                        // 抢焦点时 IME 闪烁（M3E），同时修复 Miuix overlay 不关键盘的问题。
-                        val willOpenAt = isGroup &&
-                            (newValue.text.endsWith("@") || newValue.text.endsWith("＠")) &&
-                            newValue.text.length > composer.text.length
-                        if (willOpenAt) {
-                            // 保留 hide；同时清焦点——只 hide 不清焦点会进入
-                            // 「focused 但 IME 已关」坏状态（系统 HIDE_SAME_WINDOW_FOCUSED_WITHOUT_EDITOR），
-                            // 之后点击输入框无 focus 变化就不会重新请求 IME。
-                            keyboardController?.hide()
-                            focusManager.clearFocus()
-                            imeController.hideIme("panel")
-                        }
-                        composer.onValueChange(newValue, isGroup)
-                    },
+                    state = composer.textFieldState,
                     modifier = Modifier
                         .weight(1f)
+                        // IME commitContent 通道（Gboard 剪贴板图片等）：图片转待发条并消费，
+                        // 其余原样返回（commit 返回 false，行为与无接收器时一致）。
+                        .contentReceiver(
+                            ReceiveContentListener { content ->
+                                val clipData = content.clipEntry.clipData
+                                if (clipData != null &&
+                                    clipData.description.hasMimeType("image/*")
+                                ) {
+                                    (0 until clipData.itemCount)
+                                        .map { clipData.getItemAt(it).uri }
+                                        .firstOrNull { it != null }
+                                        ?.let(onImeImageCommit)
+                                    null
+                                } else {
+                                    content
+                                }
+                            },
+                        )
                         // start 9 + Row 内缩 5 = 14dp：无语音时文本距胶囊边 14dp；有语音时 5+46+9=60dp。
                         // 无语音时再 +2 → 16dp：与 M3 文本域标准内容边距一致，空态占位符不贴胶囊圆角。
                         .padding(
@@ -2983,12 +3010,18 @@ private fun ChatInputBarMaterial(
                         lineHeight = TextUnit.Unspecified,
                         platformStyle = PlatformTextStyle(includeFontPadding = false),
                     ),
-                    onTextLayout = { lineCount = it.lineCount },
+                    onTextLayout = { getResult ->
+                        val layout = getResult()
+                        if (layout != null) lineCount = layout.lineCount
+                    },
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { submit() }),
-                    maxLines = 4,
+                    onKeyboardAction = KeyboardActionHandler { submit() },
+                    lineLimits = TextFieldLineLimits.MultiLine(
+                        minHeightInLines = 1,
+                        maxHeightInLines = 4,
+                    ),
                     cursorBrush = SolidColor(colorScheme.primary),
-                    decorationBox = { innerTextField ->
+                    decorator = TextFieldDecorator { innerTextField ->
                         // 官方 Box 模式：占位符与编辑器同锚 TopStart（CoreTextFieldRootBox
                         // 本身是 propagateMinConstraints 的 Box，裸发射两个子节点虽然今天
                         // 也重合，但依赖实现细节）。行盒样式与编辑器完全一致，占位符
