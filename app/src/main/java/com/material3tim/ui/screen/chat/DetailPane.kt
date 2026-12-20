@@ -1,8 +1,11 @@
 package com.material3tim.ui.screen.chat
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FiniteAnimationSpec
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -35,6 +38,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -43,6 +47,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
@@ -56,6 +62,7 @@ import com.material3tim.ui.LocalUiMode
 import com.material3tim.ui.UiMode
 import androidx.compose.ui.unit.IntOffset
 import androidx.navigationevent.NavigationEventInfo
+import androidx.navigationevent.NavigationEventTransitionState
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
 import com.material3tim.ui.screen.contacts.ContactDetailScreen
@@ -86,16 +93,11 @@ fun SplitChatPaneContainer(
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val paneMaxWidth = maxWidth
         // 列表栏宽度：默认约 1/3（上限 480dp），拖动值优先；上限 60%，避免详情栏被挤没。
+        // 折叠/展开瞬间容器会先以极小宽度布局（指标滞后一帧），coerceIn 的上界不能小于 280dp，
+        // 否则空区间直接 IllegalArgumentException 崩溃。
         val defaultWidth = (paneMaxWidth * 0.34f).coerceIn(280.dp, 480.dp)
-        val maxWidthDp = paneMaxWidth * 0.6f
+        val maxWidthDp = (paneMaxWidth * 0.6f).coerceAtLeast(280.dp)
 
-        // 系统/预测性返回：pane 栈深度 >1 时先逐层弹出右栏（顶栏返回走 LocalDetailPaneOnBack 同一栈）。
-        val paneBackState = rememberNavigationEventState(NavigationEventInfo.None)
-        NavigationBackHandler(
-            state = paneBackState,
-            isBackEnabled = ChatPaneState.backStack.size > 1,
-            onBackCompleted = { ChatPaneState.back() },
-        )
         CompositionLocalProvider(
             // pane 内返回 = 弹出小返回栈；ChatDetail/ContactDetail/ChatInfo 据此跳过 pop 返回栈。
             LocalDetailPaneOnBack provides { ChatPaneState.back() },
@@ -109,7 +111,8 @@ fun SplitChatPaneContainer(
                             val wDp = ChatPaneState.listWidthOverride
                                 ?.coerceIn(280.dp, maxWidthDp)
                                 ?: defaultWidth
-                            val w = wDp.roundToPx()
+                            // 再兜一层测量约束，避免窗口过渡帧列表栏超出容器。
+                            val w = wDp.roundToPx().coerceAtMost(constraints.maxWidth)
                             val placeable = measurable.measure(
                                 constraints.copy(minWidth = w, maxWidth = w),
                             )
@@ -142,11 +145,25 @@ private data class PaneFrame(val entry: PaneEntry?, val depth: Int)
 
 /**
  * pane 内容：按小返回栈顶分发（聊天/用户资料/群聊信息），空栈显示空态；
- * 栈进出带方向性滑动+淡入动画（压栈从右进、弹出向右出、同级切换淡入淡出），
- * 动效曲线随 UI 模式：Miuix folmeSpring / M3E motionScheme。
+ * - 栈进出带方向性滑动+淡入（压栈自右进、弹出向右出、同级切换淡入淡出），曲线随 UI 模式；
+ * - 预测性返回：手势进度驱动当前页跟手（右移+缩小+淡出）；松手完成时瞬时换栈（抑制
+ *   AnimatedContent 二次动画），图层进度动画回 0 让新顶自然滑入；取消则原页滑回。
  */
 @Composable
 private fun DetailPaneContent() {
+    // 系统/预测性返回：pane 栈深度 >1 时逐层弹出右栏（顶栏返回走 LocalDetailPaneOnBack 同一栈）。
+    val paneBackState = rememberNavigationEventState(NavigationEventInfo.None)
+    // 手势完成时先置抑制标志再弹栈：AnimatedContent 直接瞬时换页，由图层动画收尾。
+    var suppressNextTransition by remember { mutableStateOf(false) }
+    NavigationBackHandler(
+        state = paneBackState,
+        isBackEnabled = ChatPaneState.backStack.size > 1,
+        onBackCompleted = {
+            suppressNextTransition = true
+            ChatPaneState.back()
+        },
+    )
+
     val stack = ChatPaneState.backStack
     val frame = PaneFrame(stack.lastOrNull(), stack.size)
     val motionScheme = MaterialTheme.motionScheme
@@ -154,38 +171,80 @@ private fun DetailPaneContent() {
         UiMode.Miuix -> folmeSpring(damping = 1f, response = 0.35f)
         UiMode.Material -> motionScheme.fastSpatialSpec()
     }
-    AnimatedContent(
-        targetState = frame,
-        label = "pane-entry",
-        transitionSpec = {
-            when {
-                targetState.depth > initialState.depth ->
-                    (slideInHorizontally(slideSpec) { it / 3 } + fadeIn(tween(180))) togetherWith
-                        (slideOutHorizontally(slideSpec) { -it / 3 } + fadeOut(tween(140)))
 
-                targetState.depth < initialState.depth ->
-                    (slideInHorizontally(slideSpec) { -it / 3 } + fadeIn(tween(180))) togetherWith
-                        (slideOutHorizontally(slideSpec) { it / 3 } + fadeOut(tween(140)))
-
-                else -> fadeIn(tween(180)) togetherWith fadeOut(tween(140))
+    // 预测性返回手势图层进度：0 = 静止。graphicsLayer 内读取 → 仅图层失效，不重组。
+    val gestureProgress = remember { mutableFloatStateOf(0f) }
+    var gestureActive by remember { mutableStateOf(false) }
+    LaunchedEffect(paneBackState.transitionState) {
+        when (val st = paneBackState.transitionState) {
+            is NavigationEventTransitionState.InProgress -> {
+                gestureActive = true
+                gestureProgress.floatValue = st.latestEvent.progress
             }
-        },
-    ) { current ->
-        Box(modifier = Modifier.fillMaxSize()) {
-            when (val entry = current.entry) {
-                null -> ChatPaneEmptyState()
-                is PaneEntry.Chat -> ChatDetailScreen(
-                    chatId = entry.chatId,
-                    jumpToSeq = entry.jumpToSeq,
-                    jumpToMsgId = entry.jumpToMsgId,
-                )
-                is PaneEntry.Contact -> ContactDetailScreen(
-                    contactId = entry.contactId,
-                    chatId = entry.chatId,
-                    uid = entry.uid,
-                    uin = entry.uin,
-                )
-                is PaneEntry.GroupInfo -> ChatInfoScreen(entry.chatId)
+
+            else -> if (gestureActive) {
+                // 手势结束：完成时 onBackCompleted 已把栈弹出（瞬时换页），取消则栈不变；
+                // 两种情况都把图层进度动画回 0（新顶从偏移处滑入 / 原页滑回原位）。
+                gestureActive = false
+                val start = gestureProgress.floatValue
+                if (start > 0f) {
+                    animate(initialValue = start, targetValue = 0f, animationSpec = tween(220)) { v, _ ->
+                        gestureProgress.floatValue = v
+                    }
+                }
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .graphicsLayer {
+                val p = gestureProgress.floatValue
+                translationX = size.width * 0.4f * p
+                scaleX = 1f - 0.06f * p
+                scaleY = 1f - 0.06f * p
+                alpha = 1f - 0.45f * p
+                transformOrigin = TransformOrigin(0.5f, 0.5f)
+            },
+    ) {
+        AnimatedContent(
+            targetState = frame,
+            label = "pane-entry",
+            transitionSpec = {
+                if (suppressNextTransition) {
+                    // 手势已把页面带到目标处，避免 AnimatedContent 再播一遍弹出动画。
+                    suppressNextTransition = false
+                    EnterTransition.None togetherWith ExitTransition.None
+                } else when {
+                    targetState.depth > initialState.depth ->
+                        (slideInHorizontally(slideSpec) { it / 3 } + fadeIn(tween(180))) togetherWith
+                            (slideOutHorizontally(slideSpec) { -it / 3 } + fadeOut(tween(140)))
+
+                    targetState.depth < initialState.depth ->
+                        (slideInHorizontally(slideSpec) { -it / 3 } + fadeIn(tween(180))) togetherWith
+                            (slideOutHorizontally(slideSpec) { it / 3 } + fadeOut(tween(140)))
+
+                    else -> fadeIn(tween(180)) togetherWith fadeOut(tween(140))
+                }
+            },
+        ) { current ->
+            Box(modifier = Modifier.fillMaxSize()) {
+                when (val entry = current.entry) {
+                    null -> ChatPaneEmptyState()
+                    is PaneEntry.Chat -> ChatDetailScreen(
+                        chatId = entry.chatId,
+                        jumpToSeq = entry.jumpToSeq,
+                        jumpToMsgId = entry.jumpToMsgId,
+                    )
+                    is PaneEntry.Contact -> ContactDetailScreen(
+                        contactId = entry.contactId,
+                        chatId = entry.chatId,
+                        uid = entry.uid,
+                        uin = entry.uin,
+                    )
+                    is PaneEntry.GroupInfo -> ChatInfoScreen(entry.chatId)
+                }
             }
         }
     }
@@ -205,7 +264,8 @@ private fun PaneDividerHandle(
     val haptic = LocalHapticFeedback.current
     var dragging by remember { mutableStateOf(false) }
     val minPx = with(density) { 280.dp.toPx() }
-    val maxPx = with(density) { snapPoints.last().toPx() }
+    // 折叠/展开过渡帧容器可能极窄：上界不能小于下界，否则空区间崩溃。
+    val maxPx = maxOf(minPx, with(density) { snapPoints.last().toPx() })
     val snapRadiusPx = with(density) { 36.dp.toPx() }
 
     val dragState = rememberDraggableState { delta ->
@@ -282,12 +342,11 @@ private fun handleIdleColor() = when (LocalUiMode.current) {
 
 @Composable
 private fun handleHighlightColor(dragging: Boolean) = when (LocalUiMode.current) {
+    // 不拖动时完全隐藏长线（只留中央把手）；拖动中显示主题色高亮。
     UiMode.Material ->
-        if (dragging) MaterialTheme.colorScheme.primary
-        else MaterialTheme.colorScheme.outlineVariant
+        if (dragging) MaterialTheme.colorScheme.primary else androidx.compose.ui.graphics.Color.Transparent
     UiMode.Miuix ->
-        if (dragging) MiuixTheme.colorScheme.primary
-        else MiuixTheme.colorScheme.dividerLine
+        if (dragging) MiuixTheme.colorScheme.primary else androidx.compose.ui.graphics.Color.Transparent
 }
 
 /** 双栏未选中会话时的右侧空态。 */
