@@ -265,6 +265,7 @@ private fun DetailPaneContent() {
                         uin = entry.uin,
                     )
                     is PaneEntry.GroupInfo -> ChatInfoScreen(entry.chatId)
+                    is PaneEntry.Page -> com.material3tim.ui.RouteContent(entry.route)
                 }
             }
         }
@@ -405,3 +406,13 @@ fun ChatPaneEmptyState() {
 
 /** 双栏 pane 内页面的返回回调：由 [SplitChatPaneContainer] 提供，null = 整页（压栈）模式。 */
 val LocalDetailPaneOnBack = androidx.compose.runtime.compositionLocalOf<(() -> Unit)?> { null }
+
+/**
+ * pane 感知返回：双栏内优先弹 pane 返回栈，窄屏/整页模式回落到调用方给的 pop。
+ * 可进 pane 的页面顶栏返回统一用它，避免双栏时误弹整页导航栈。
+ */
+@Composable
+fun rememberPaneBack(fallback: () -> Unit): () -> Unit {
+    val paneOnBack = LocalDetailPaneOnBack.current
+    return androidx.compose.runtime.remember(paneOnBack) { { if (paneOnBack != null) paneOnBack() else fallback() } }
+}

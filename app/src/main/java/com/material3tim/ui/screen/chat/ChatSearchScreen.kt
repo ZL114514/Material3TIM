@@ -87,7 +87,7 @@ fun ChatSearchScreen(chatId: String) {
         }
     }
 
-    val onBack: () -> Unit = { navigator.pop() }
+    val onBack: () -> Unit = rememberPaneBack { navigator.pop() }
     val onKeywordChange: (String) -> Unit = { keyword = it }
     // 点击结果：进聊天详情页，用 jumpToSeq 定位到该条消息（定位由 ChatDetailScreen 实现）。
     val keyboardController = LocalSoftwareKeyboardController.current

@@ -44,6 +44,7 @@ import com.material3tim.ui.component.miuix.hyper.groupedCardItems
 import com.material3tim.ui.navigation3.LocalNavigator
 import com.material3tim.ui.navigation3.Route
 import com.material3tim.ui.screen.chat.openChatDetail
+import com.material3tim.ui.screen.chat.rememberPaneBack
 import com.material3tim.ui.theme.LocalEnableBlur
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
@@ -86,7 +87,7 @@ fun GroupChatsMiuix(groupChats: List<ChatItem>) {
                     isContentScrolled = listState.canScrollBackward,
                     backdrop = backdrop,
                     scrollBehavior = scrollBehavior,
-                    navigationIcon = { HyperBackIcon(onClick = { navigator.pop() }) },
+                    navigationIcon = { HyperBackIcon(onClick = rememberPaneBack { navigator.pop() }) },
                 )
             },
             popupHost = { },

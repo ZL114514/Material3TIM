@@ -22,6 +22,7 @@ import com.material3tim.ui.LocalUiMode
 import com.material3tim.ui.component.ChatAvatar
 import com.material3tim.ui.UiMode
 import com.material3tim.ui.navigation3.LocalNavigator
+import com.material3tim.ui.screen.chat.rememberPaneBack
 import com.material3tim.ui.navigation3.Route
 import com.material3tim.ui.screen.chat.openChatDetail
 import com.material3tim.ui.screen.chat.openPaneProfile
@@ -96,7 +97,7 @@ fun GlobalSearchScreen() {
         }
     }
 
-    val onBack: () -> Unit = { navigator.pop() }
+    val onBack: () -> Unit = rememberPaneBack { navigator.pop() }
     val onKeywordChange: (String) -> Unit = { keyword = it }
     val onRetry: () -> Unit = { retryTick += 1 }
     // 点击消息：进聊天详情页并用 jumpToSeq/jumpToMsgId 定位到该条消息。

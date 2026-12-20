@@ -133,9 +133,9 @@ fun ChatPagerMiuix(
     val onChatCardClick: (ChatItem) -> Unit = remember(actions) {
         { chat ->
             if (chat.id == GroupAssistantChatId) {
-                navigator.push(Route.GroupAssistant)
+                openPanePage(navigator, Route.GroupAssistant)
             } else if (chat.id == ChannelEntryChatId) {
-                navigator.push(Route.Channels)
+                openPanePage(navigator, Route.Channels)
             } else {
                 if (AppDataSources.hasLiveMessages) {
                     // 点击即预取（共享 in-flight 请求）：聊天页进入时直接 await，转场结束即可显示气泡。
@@ -339,7 +339,7 @@ fun ChatPagerMiuix(
                                             Modifier.pointerInput(Unit) {
                                                 // 点顶部胶囊搜索框：进入全局搜索页（消息/联系人/群聊）。
                                                 detectTapGestures {
-                                                    navigator.push(Route.GlobalSearch)
+                                                    openPanePage(navigator, Route.GlobalSearch)
                                                 }
                                             }
                                         } else {

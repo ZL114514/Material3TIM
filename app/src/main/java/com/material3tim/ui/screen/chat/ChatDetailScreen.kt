@@ -643,7 +643,7 @@ private fun ChatDetailContent(
         val ids = selectedMessageIds.toList()
         if (ids.isNotEmpty()) {
             onExitSelection()
-            navigator.push(Route.Forward(chat.id, ids, merged = merged))
+            openPanePage(navigator, Route.Forward(chat.id, ids, merged = merged))
         }
     }
 
@@ -674,7 +674,7 @@ private fun ChatDetailContent(
     val onForwardMessage: (ChatMessage) -> Unit = { message ->
         val id = message.chatRecordMsgId
         if (id != 0L) {
-            navigator.push(Route.Forward(chat.id, listOf(id), preview = forwardPreviewOf(message)))
+            openPanePage(navigator, Route.Forward(chat.id, listOf(id), preview = forwardPreviewOf(message)))
         } else {
             android.widget.Toast.makeText(
                 context,
@@ -1335,7 +1335,7 @@ private fun ChatDetailContent(
     val onOpenInfo: () -> Unit = { openPaneGroupInfo(navigator, chat.id) }
     // 群公告类型 ARK 卡片：进入当前会话的群公告页（不按外部链接打开）。
     val onArkGroupNoticeClick: (ChatMessage) -> Unit = { message ->
-        navigator.push(Route.ChatNotice(message.chatId.ifBlank { chat.id }))
+        openPanePage(navigator, Route.ChatNotice(message.chatId.ifBlank { chat.id }))
     }
     // 点消息头像进入统一「用户资料」页；系统消息/无发送者 uid 的消息不响应。
     // DataLine 设备会话（我的手机/电脑/平板）里消息的 senderUid 可能指向别的设备，

@@ -28,6 +28,9 @@ sealed interface PaneEntry {
     ) : PaneEntry
 
     data class GroupInfo(val chatId: String) : PaneEntry
+
+    /** 通用整页路由进 pane（群成员/群文件/搜索/转发等）。 */
+    data class Page(val route: Route) : PaneEntry
 }
 
 /**
@@ -92,6 +95,19 @@ object ChatPaneState {
         }
     }
 
+    /** 页面压栈：栈非空追加（页内导航，如群信息→群成员），空则作为首个页面。 */
+    fun push(entry: PaneEntry) {
+        if (backStack.lastOrNull() == entry) return
+        backStack = if (backStack.isEmpty()) listOf(entry) else backStack + entry
+    }
+
+    /** pane 栈弹到会话页（转发完成后回来源聊天）。 */
+    fun popUntilChat() {
+        while (backStack.size > 1 && backStack.lastOrNull() !is PaneEntry.Chat) {
+            backStack = backStack.dropLast(1)
+        }
+    }
+
     fun back() {
         if (backStack.isNotEmpty()) {
             backStack = backStack.dropLast(1)
@@ -122,14 +138,26 @@ internal fun Route.toPaneEntry(): PaneEntry? = when (this) {
     is Route.ChatDetail -> PaneEntry.Chat(chatId, jumpToSeq, jumpToMsgId)
     is Route.ContactDetail -> PaneEntry.Contact(contactId, chatId, uid, uin)
     is Route.ChatInfo -> PaneEntry.GroupInfo(chatId)
-    else -> null
+    is Route.ChatMembers, is Route.ChatNotice, is Route.ChatNoticeDetail -> PaneEntry.Page(this)
+    is Route.ChatSearch, is Route.ChatRecord, is Route.ChatFiles -> PaneEntry.Page(this)
+    is Route.ForwardGroupAssistant, is Route.Forward -> PaneEntry.Page(this)
+    else -> if (paneMigratableRoutes.contains(this)) PaneEntry.Page(this) else null
 }
+
+/** 允许进 pane 的整页路由（群成员/群文件/搜索/转发/群助手/通讯录二级页/我的二级页/全局搜索）。 */
+private val paneMigratableRoutes: Set<Route> = setOf<Route>(
+    Route.NewFriends, Route.GroupChats, Route.Tags, Route.OfficialAccounts,
+    Route.GroupAssistant, Route.Channels,
+    Route.EditProfile, Route.Favorites, Route.Files, Route.Wallet, Route.Services,
+    Route.GlobalSearch,
+)
 
 /** pane 条目 → 整页路由。 */
 internal fun PaneEntry.toRoute(): Route = when (this) {
     is PaneEntry.Chat -> Route.ChatDetail(chatId, jumpToSeq, jumpToMsgId)
     is PaneEntry.Contact -> Route.ContactDetail(contactId, chatId, uid, uin)
     is PaneEntry.GroupInfo -> Route.ChatInfo(chatId)
+    is PaneEntry.Page -> route
 }
 
 private fun popToMain(navigator: Navigator) {
@@ -184,5 +212,27 @@ fun openPaneGroupInfo(navigator: Navigator, chatId: String) {
         ChatPaneState.openOrReset(PaneEntry.GroupInfo(chatId))
     } else {
         navigator.push(Route.ChatInfo(chatId))
+    }
+}
+
+/**
+ * 通用页面打开入口：宽屏双栏 → 回到消息页并压入 pane 返回栈；
+ * 窄屏 → 压栈整页（原行为）。
+ */
+fun openPanePage(navigator: Navigator, route: Route) {
+    if (isSplitPaneActive()) {
+        popToMain(navigator)
+        ChatPaneState.push(PaneEntry.Page(route))
+    } else {
+        navigator.push(route)
+    }
+}
+
+/** 转发完成回来源聊天：宽屏弹 pane 栈到会话页；窄屏弹整页栈到 ChatDetail。 */
+fun popBackToSourceChat(navigator: Navigator) {
+    if (ChatPaneState.backStack.isNotEmpty()) {
+        ChatPaneState.popUntilChat()
+    } else {
+        navigator.popUntil { it is Route.ChatDetail }
     }
 }
