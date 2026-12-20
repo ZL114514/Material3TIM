@@ -86,16 +86,10 @@ object ChatPaneState {
         lastChatId = chatId
     }
 
-    /** 资料/群信息：pane 顶是聊天则压栈（返回回聊天），否则重置栈（从联系人列表等入口打开）。 */
-    fun openOrReset(entry: PaneEntry) {
-        backStack = if (backStack.lastOrNull() is PaneEntry.Chat) {
-            backStack + entry
-        } else {
-            listOf(entry)
-        }
-    }
-
-    /** 页面压栈：栈非空追加（页内导航，如群信息→群成员），空则作为首个页面。 */
+    /**
+     * 资料/群信息：统一压栈（栈非空追加，如 群信息→成员→资料 链式返回；
+     * 空栈时等同于作为首个页面）。打开会话（openChat）才是重置栈的顶层动作。
+     */
     fun push(entry: PaneEntry) {
         if (backStack.lastOrNull() == entry) return
         backStack = if (backStack.isEmpty()) listOf(entry) else backStack + entry
@@ -199,7 +193,7 @@ fun openPaneProfile(
 ) {
     if (isSplitPaneActive()) {
         popToMain(navigator)
-        ChatPaneState.openOrReset(PaneEntry.Contact(contactId, chatId, uid, uin))
+        ChatPaneState.push(PaneEntry.Contact(contactId, chatId, uid, uin))
     } else {
         navigator.push(Route.ContactDetail(contactId, chatId, uid, uin))
     }
@@ -209,7 +203,7 @@ fun openPaneProfile(
 fun openPaneGroupInfo(navigator: Navigator, chatId: String) {
     if (isSplitPaneActive()) {
         popToMain(navigator)
-        ChatPaneState.openOrReset(PaneEntry.GroupInfo(chatId))
+        ChatPaneState.push(PaneEntry.GroupInfo(chatId))
     } else {
         navigator.push(Route.ChatInfo(chatId))
     }
