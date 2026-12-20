@@ -70,7 +70,7 @@ private fun ScrollableFloatingToolbar(
     shape: Shape = CircleShape,
     edgePadding: Dp = 8.dp,
     maxWidth: Dp = 348.dp,
-    shadowElevation: Dp = 3.dp,
+    shadowElevation: Dp = 6.dp,
 ) {
     val scrollState = rememberScrollState()
     Surface(
