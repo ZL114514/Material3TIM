@@ -44,6 +44,20 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.draganddrop.dragAndDropTarget
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material3.Surface
+import androidx.compose.ui.draganddrop.DragAndDropEvent
+import androidx.compose.ui.draganddrop.DragAndDropTarget
+import androidx.compose.ui.draganddrop.toAndroidDragEvent
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -1238,6 +1252,46 @@ private fun ChatDetailContent(
         }
     }
 
+    // 输入区外部媒体（拖放 / 剪贴板图片）：与相册多选共用「复制→解码→发送/待发」链路。
+    val onExternalMedia: (List<Uri>) -> Unit = { uris ->
+        scope.launch {
+            uris.forEachIndexed { index, uri ->
+                val (mime, displayName) = withContext(Dispatchers.IO) {
+                    val type = runCatching { context.contentResolver.getType(uri) }
+                        .getOrNull()
+                        .orEmpty()
+                    type to queryDisplayName(context, uri)
+                }
+                when {
+                    mime.startsWith("video/") || isVideoDisplayName(displayName) ->
+                        copyAndSendPickedVideo(uri, index, mime)
+                    mime.startsWith("image/") ->
+                        copyAndStagePickedImage(uri, "image_${System.nanoTime()}_$index.jpg")
+                    else -> handlePickedFile(uri)
+                }
+            }
+        }
+    }
+    // 剪贴板图片芯片：检测到剪贴板含图片时一键粘贴为待发图（可关闭）。
+    var clipboardImageDismissed by remember { mutableStateOf(false) }
+    val clipboardHasImage = rememberClipboardHasImage()
+    val clipboardChip: @Composable () -> Unit = {
+        if (clipboardHasImage && !clipboardImageDismissed) {
+            ClipboardImagePasteChip(
+                onPaste = {
+                    val uri = primaryClipImageUri(context)
+                    if (uri != null) {
+                        scope.launch {
+                            copyAndStagePickedImage(uri, "image_clip_${System.nanoTime()}.jpg")
+                        }
+                    }
+                    clipboardImageDismissed = true
+                },
+                onDismiss = { clipboardImageDismissed = true },
+            )
+        }
+    }
+
     // 附件面板相机项：false=拍照（原流程），true=录像。
     val onCameraAction: (Boolean) -> Unit = { isVideo ->
         if (isVideo) {
@@ -2128,6 +2182,8 @@ private fun ChatDetailContent(
             onAtSender = onAtSender,
             onAddToFavorite = onAddToFavorite,
             onStartVoiceRecord = onStartVoiceRecord,
+            onExternalMedia = onExternalMedia,
+            clipboardChip = clipboardChip,
             initialMessagesLoaded = initialMessagesLoaded,
             replyTarget = replyTarget,
             onReplyRequest = { replyTarget = it },
@@ -2193,6 +2249,8 @@ private fun ChatDetailContent(
             onAtSender = onAtSender,
             onAddToFavorite = onAddToFavorite,
             onStartVoiceRecord = onStartVoiceRecord,
+            onExternalMedia = onExternalMedia,
+            clipboardChip = clipboardChip,
             initialMessagesLoaded = initialMessagesLoaded,
             replyTarget = replyTarget,
             onReplyRequest = { replyTarget = it },
@@ -2673,6 +2731,111 @@ private fun decodeImageSize(file: File): Pair<Int, Int> = runCatching {
     BitmapFactory.decodeFile(file.absolutePath, options)
     options.outWidth to options.outHeight
 }.getOrDefault(0 to 0)
+
+// ─────────────── 输入区外部媒体：拖放 & 剪贴板图片粘贴 ───────────────
+
+/** 输入区拖放目标：接受带 Uri 的拖入（图库/文件分屏拖图、多选拖放）。 */
+@Composable
+internal fun chatMediaDropModifier(onMedia: (List<Uri>) -> Unit): Modifier {
+    val context = LocalContext.current
+    val target = remember {
+        object : DragAndDropTarget {
+            override fun onDrop(event: DragAndDropEvent): Boolean {
+                val dragEvent = event.toAndroidDragEvent()
+                val clip = dragEvent?.clipData ?: return false
+                val uris = (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
+                if (uris.isEmpty()) return false
+                // 跨应用拖入的 URI 要显式申请读权限，复制到缓存才读得出来。
+                (context as? android.app.Activity)?.let {
+                    runCatching { it.requestDragAndDropPermissions(dragEvent) }
+                }
+                onMedia(uris)
+                return true
+            }
+        }
+    }
+    return Modifier.dragAndDropTarget(
+        shouldStartDragAndDrop = { event ->
+            event.toAndroidDragEvent()?.clipData
+                ?.let { clip -> (0 until clip.itemCount).any { clip.getItemAt(it).uri != null } } == true
+        },
+        target = target,
+    )
+}
+
+/** 剪贴板是否含图片：只读 primaryClipDescription，不触发系统「已粘贴」提示。 */
+@Composable
+internal fun rememberClipboardHasImage(): Boolean {
+    val context = LocalContext.current
+    var hasImage by remember { mutableStateOf(false) }
+    DisposableEffect(context) {
+        val cm = context.getSystemService(android.content.ClipboardManager::class.java)
+        if (cm == null) {
+            onDispose { }
+        } else {
+            val check = {
+                hasImage = runCatching {
+                    cm.primaryClipDescription?.hasMimeType("image/*") == true
+                }.getOrDefault(false)
+            }
+            val listener = android.content.ClipboardManager.OnPrimaryClipChangedListener { check() }
+            cm.addPrimaryClipChangedListener(listener)
+            check()
+            onDispose { cm.removePrimaryClipChangedListener(listener) }
+        }
+    }
+    return hasImage
+}
+
+/** 读剪贴板里的第一个图片 Uri（用户点芯片时才读，此时读剪贴板是用户意图）。 */
+private fun primaryClipImageUri(context: Context): Uri? {
+    val cm = context.getSystemService(android.content.ClipboardManager::class.java) ?: return null
+    val clip = runCatching { cm.primaryClip }.getOrNull() ?: return null
+    return (0 until clip.itemCount)
+        .map { clip.getItemAt(it) }
+        .firstOrNull { it.uri != null }
+        ?.uri
+}
+
+/** 「剪贴板有图片」芯片：value 版 BasicTextField 不支持 contentReceiver，用它承载图片粘贴。 */
+@Composable
+internal fun ClipboardImagePasteChip(onPaste: () -> Unit, onDismiss: () -> Unit) {
+    Surface(
+        onClick = onPaste,
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier.padding(bottom = 6.dp),
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 14.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                Icons.Filled.Image,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = stringResource(R.string.chat_clipboard_image_paste),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Spacer(Modifier.width(4.dp))
+            Icon(
+                Icons.Filled.Close,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onDismiss)
+                    .padding(5.dp),
+            )
+        }
+    }
+}
 
 internal fun formatMediaSize(bytes: Long): String = when {
     bytes <= 0L -> ""

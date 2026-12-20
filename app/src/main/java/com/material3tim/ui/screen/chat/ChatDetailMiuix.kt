@@ -318,6 +318,10 @@ internal fun ChatDetailMiuix(
     hasMoreOlder: Boolean = true,
     onAttachAction: (ChatAttachAction) -> Unit = {},
     onCameraAction: (Boolean) -> Unit = {},
+    /** 输入区拖放：外部应用拖入的媒体 Uri（图片/视频/文件），由 ChatDetailScreen 分流发送。 */
+    onExternalMedia: (List<android.net.Uri>) -> Unit = {},
+    /** 剪贴板图片粘贴芯片（渲染在待发图片条上方）。 */
+    clipboardChip: @Composable () -> Unit = {},
     onSendCustomEmoji: (CustomEmoji) -> Unit = {},
     onSendStickerPackEmoji: (packId: String, eId: String) -> Unit = { _, _ -> },
     onSendSuperEmoji: (SuperEmojiItem) -> Unit = {},
@@ -1096,7 +1100,8 @@ internal fun ChatDetailMiuix(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .padding(start = contentStartPadding, end = contentEndPadding),
+                .padding(start = contentStartPadding, end = contentEndPadding)
+            .then(chatMediaDropModifier(onExternalMedia)),
             replyTarget = replyTarget,
             onContentHeightChanged = { composerBarHeightPx = it },
             onPanelHeightChanged = { panelHeightPx = it },
@@ -1110,7 +1115,8 @@ internal fun ChatDetailMiuix(
                             }
                         },
                         pendingImages = {
-                            // 待发送图片预览：放到引用条上方（无引用时也在输入栏上方）。
+                            // 剪贴板图片芯片 + 待发送图片预览：放到引用条上方（无引用时也在输入栏上方）。
+                            clipboardChip()
                             AnimatedPendingImageStrip(
                                 images = composer.pendingImages,
                                 onRemove = { composer.removePendingImage(it) },
