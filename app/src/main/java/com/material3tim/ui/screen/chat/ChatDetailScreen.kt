@@ -44,19 +44,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.draganddrop.dragAndDropTarget
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Image
-import androidx.compose.material3.Surface
 import androidx.compose.ui.draganddrop.DragAndDropEvent
 import androidx.compose.ui.draganddrop.DragAndDropTarget
 import androidx.compose.ui.draganddrop.toAndroidDragEvent
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -1252,43 +1243,44 @@ private fun ChatDetailContent(
         }
     }
 
-    // 输入区外部媒体（拖放 / 剪贴板图片）：与相册多选共用「复制→解码→发送/待发」链路。
-    val onExternalMedia: (List<Uri>) -> Unit = { uris ->
-        scope.launch {
-            uris.forEachIndexed { index, uri ->
-                val (mime, displayName) = withContext(Dispatchers.IO) {
-                    val type = runCatching { context.contentResolver.getType(uri) }
-                        .getOrNull()
-                        .orEmpty()
-                    type to queryDisplayName(context, uri)
+    // 聊天页外部内容（拖放 / 剪贴板图片）：与相册多选共用「复制→解码→发送/待发」链路。
+    val onExternalContent: (List<Uri>, String?) -> Unit = { uris, text ->
+        when {
+            uris.isNotEmpty() -> scope.launch {
+                uris.forEachIndexed { index, uri ->
+                    val (mime, displayName) = withContext(Dispatchers.IO) {
+                        val type = runCatching { context.contentResolver.getType(uri) }
+                            .getOrNull()
+                            .orEmpty()
+                        type to queryDisplayName(context, uri)
+                    }
+                    when {
+                        mime.startsWith("video/") || isVideoDisplayName(displayName) ->
+                            copyAndSendPickedVideo(uri, index, mime)
+                        mime.startsWith("image/") ->
+                            copyAndStagePickedImage(uri, "image_${System.nanoTime()}_$index.jpg")
+                        else -> handlePickedFile(uri)
+                    }
                 }
-                when {
-                    mime.startsWith("video/") || isVideoDisplayName(displayName) ->
-                        copyAndSendPickedVideo(uri, index, mime)
-                    mime.startsWith("image/") ->
-                        copyAndStagePickedImage(uri, "image_${System.nanoTime()}_$index.jpg")
-                    else -> handlePickedFile(uri)
-                }
+            }
+            !text.isNullOrBlank() -> {
+                // 拖入纯文本：追加进输入框（跨应用拖字、浏览器选中拖入）。
+                composer.onTextChange(composer.text + text)
             }
         }
     }
-    // 剪贴板图片芯片：检测到剪贴板含图片时一键粘贴为待发图（可关闭）。
-    var clipboardImageDismissed by remember { mutableStateOf(false) }
-    val clipboardHasImage = rememberClipboardHasImage()
-    val clipboardChip: @Composable () -> Unit = {
-        if (clipboardHasImage && !clipboardImageDismissed) {
-            ClipboardImagePasteChip(
-                onPaste = {
-                    val uri = primaryClipImageUri(context)
-                    if (uri != null) {
-                        scope.launch {
-                            copyAndStagePickedImage(uri, "image_clip_${System.nanoTime()}.jpg")
-                        }
-                    }
-                    clipboardImageDismissed = true
-                },
-                onDismiss = { clipboardImageDismissed = true },
-            )
+    // 长按工具栏「粘贴」拦截：剪贴板含图片 → 图片进待发条；否则默认文本粘贴。
+    val onClipboardImagePaste: () -> Boolean = {
+        if (!clipboardHasImageDescription(context)) {
+            false
+        } else {
+            val uri = primaryClipImageUri(context)
+            if (uri != null) {
+                scope.launch { copyAndStagePickedImage(uri, "image_clip_${System.nanoTime()}.jpg") }
+                true
+            } else {
+                false
+            }
         }
     }
 
@@ -2182,8 +2174,8 @@ private fun ChatDetailContent(
             onAtSender = onAtSender,
             onAddToFavorite = onAddToFavorite,
             onStartVoiceRecord = onStartVoiceRecord,
-            onExternalMedia = onExternalMedia,
-            clipboardChip = clipboardChip,
+            onExternalContent = onExternalContent,
+            onClipboardImagePaste = onClipboardImagePaste,
             initialMessagesLoaded = initialMessagesLoaded,
             replyTarget = replyTarget,
             onReplyRequest = { replyTarget = it },
@@ -2249,8 +2241,8 @@ private fun ChatDetailContent(
             onAtSender = onAtSender,
             onAddToFavorite = onAddToFavorite,
             onStartVoiceRecord = onStartVoiceRecord,
-            onExternalMedia = onExternalMedia,
-            clipboardChip = clipboardChip,
+            onExternalContent = onExternalContent,
+            onClipboardImagePaste = onClipboardImagePaste,
             initialMessagesLoaded = initialMessagesLoaded,
             replyTarget = replyTarget,
             onReplyRequest = { replyTarget = it },
@@ -2732,62 +2724,51 @@ private fun decodeImageSize(file: File): Pair<Int, Int> = runCatching {
     options.outWidth to options.outHeight
 }.getOrDefault(0 to 0)
 
-// ─────────────── 输入区外部媒体：拖放 & 剪贴板图片粘贴 ───────────────
+// ─────────────── 输入区外部内容：拖放 & 剪贴板图片粘贴 ───────────────
 
-/** 输入区拖放目标：接受带 Uri 的拖入（图库/文件分屏拖图、多选拖放）。 */
+/**
+ * 聊天页拖放目标：接受带 Uri 或文本的拖入。Uri 走媒体分流，纯文本追加进输入框。
+ * 目标应挂在页面根：厂商（荣耀 HnContentReg 等）只在拖入区有接收者时才允许跨应用拖放，
+ * 挂在底部输入栏时拖到列表区域会直接被系统判「不支持拖拽」。
+ */
 @Composable
-internal fun chatMediaDropModifier(onMedia: (List<Uri>) -> Unit): Modifier {
-    val context = LocalContext.current
+internal fun chatMediaDropModifier(onExternalContent: (List<Uri>, String?) -> Unit): Modifier {
+    // onDrop 是普通回调，Activity 需在组合期捕获。
+    val activity = LocalContext.current as? android.app.Activity
     val target = remember {
         object : DragAndDropTarget {
             override fun onDrop(event: DragAndDropEvent): Boolean {
                 val dragEvent = event.toAndroidDragEvent()
                 val clip = dragEvent?.clipData ?: return false
                 val uris = (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
-                if (uris.isEmpty()) return false
+                val text = (0 until clip.itemCount)
+                    .map { clip.getItemAt(it).coerceToText(null) }
+                    .firstOrNull { !it.isNullOrBlank() }
+                    ?.toString()
+                if (uris.isEmpty() && text == null) return false
                 // 跨应用拖入的 URI 要显式申请读权限，复制到缓存才读得出来。
-                (context as? android.app.Activity)?.let {
-                    runCatching { it.requestDragAndDropPermissions(dragEvent) }
+                if (uris.isNotEmpty()) {
+                    activity?.let { runCatching { it.requestDragAndDropPermissions(dragEvent) } }
                 }
-                onMedia(uris)
+                onExternalContent(uris, text)
                 return true
             }
         }
     }
     return Modifier.dragAndDropTarget(
-        shouldStartDragAndDrop = { event ->
-            event.toAndroidDragEvent()?.clipData
-                ?.let { clip -> (0 until clip.itemCount).any { clip.getItemAt(it).uri != null } } == true
-        },
+        // 只要有 ClipData 就声明可接收（系统据此显示可放置状态，厂商框架尤其依赖这个）。
+        shouldStartDragAndDrop = { event -> event.toAndroidDragEvent()?.clipData != null },
         target = target,
     )
 }
 
 /** 剪贴板是否含图片：只读 primaryClipDescription，不触发系统「已粘贴」提示。 */
-@Composable
-internal fun rememberClipboardHasImage(): Boolean {
-    val context = LocalContext.current
-    var hasImage by remember { mutableStateOf(false) }
-    DisposableEffect(context) {
-        val cm = context.getSystemService(android.content.ClipboardManager::class.java)
-        if (cm == null) {
-            onDispose { }
-        } else {
-            val check = {
-                hasImage = runCatching {
-                    cm.primaryClipDescription?.hasMimeType("image/*") == true
-                }.getOrDefault(false)
-            }
-            val listener = android.content.ClipboardManager.OnPrimaryClipChangedListener { check() }
-            cm.addPrimaryClipChangedListener(listener)
-            check()
-            onDispose { cm.removePrimaryClipChangedListener(listener) }
-        }
-    }
-    return hasImage
-}
+private fun clipboardHasImageDescription(context: Context): Boolean = runCatching {
+    val cm = context.getSystemService(android.content.ClipboardManager::class.java) ?: return false
+    cm.primaryClipDescription?.hasMimeType("image/*") == true
+}.getOrDefault(false)
 
-/** 读剪贴板里的第一个图片 Uri（用户点芯片时才读，此时读剪贴板是用户意图）。 */
+/** 读剪贴板里的第一个图片 Uri（用户点「粘贴」时才读，此时读剪贴板是用户意图）。 */
 private fun primaryClipImageUri(context: Context): Uri? {
     val cm = context.getSystemService(android.content.ClipboardManager::class.java) ?: return null
     val clip = runCatching { cm.primaryClip }.getOrNull() ?: return null
@@ -2797,44 +2778,36 @@ private fun primaryClipImageUri(context: Context): Uri? {
         ?.uri
 }
 
-/** 「剪贴板有图片」芯片：value 版 BasicTextField 不支持 contentReceiver，用它承载图片粘贴。 */
-@Composable
-internal fun ClipboardImagePasteChip(onPaste: () -> Unit, onDismiss: () -> Unit) {
-    Surface(
-        onClick = onPaste,
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        modifier = Modifier.padding(bottom = 6.dp),
+/**
+ * 长按工具栏的图片粘贴拦截：剪贴板含图片时「粘贴」= 图片进待发条（[onPasteImage] 返回
+ * true 表示已消费），否则回落默认文本粘贴（富文本自动降级纯文本）。value 版
+ * BasicTextField 不支持 contentReceiver，就地图片粘贴经此实现。
+ */
+internal class ImagePasteTextToolbar(
+    private val delegate: androidx.compose.ui.platform.TextToolbar,
+    private val onPasteImage: () -> Boolean,
+) : androidx.compose.ui.platform.TextToolbar {
+    override fun showMenu(
+        rect: androidx.compose.ui.geometry.Rect,
+        onCopyRequested: (() -> Unit)?,
+        onPasteRequested: (() -> Unit)?,
+        onCutRequested: (() -> Unit)?,
+        onSelectAllRequested: (() -> Unit)?,
     ) {
-        Row(
-            modifier = Modifier.padding(start = 14.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(
-                Icons.Filled.Image,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(18.dp),
-            )
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = stringResource(R.string.chat_clipboard_image_paste),
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
-            Spacer(Modifier.width(4.dp))
-            Icon(
-                Icons.Filled.Close,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier
-                    .size(28.dp)
-                    .clip(CircleShape)
-                    .clickable(onClick = onDismiss)
-                    .padding(5.dp),
-            )
+        val paste = if (onPasteRequested == null) {
+            null
+        } else {
+            {
+                if (!onPasteImage()) onPasteRequested()
+            }
         }
+        delegate.showMenu(rect, onCopyRequested, paste, onCutRequested, onSelectAllRequested)
     }
+
+    override fun hide() = delegate.hide()
+
+    override val status: androidx.compose.ui.platform.TextToolbarStatus
+        get() = delegate.status
 }
 
 internal fun formatMediaSize(bytes: Long): String = when {

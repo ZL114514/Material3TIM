@@ -165,7 +165,6 @@
     <!-- ========== 聊天详情 / 聊天信息 ========== -->
     <string name="chat_send">发送</string>
     <string name="chat_voice">语音</string>
-    <string name="chat_clipboard_image_paste">粘贴剪贴板图片</string>
     <string name="chat_back_to_bottom">回到最底部</string>
     <string name="chat_voice_record_started">已打开系统录音机，录完返回即可发送</string>
     <string name="chat_voice_record_unavailable">当前设备不支持系统录音机，或已有录音正在进行</string>

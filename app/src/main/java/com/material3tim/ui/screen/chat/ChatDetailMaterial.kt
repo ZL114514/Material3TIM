@@ -325,10 +325,10 @@ internal fun ChatDetailMaterial(
     hasMoreOlder: Boolean = true,
     onAttachAction: (ChatAttachAction) -> Unit = {},
     onCameraAction: (Boolean) -> Unit = {},
-    /** 输入区拖放：外部应用拖入的媒体 Uri（图片/视频/文件），由 ChatDetailScreen 分流发送。 */
-    onExternalMedia: (List<android.net.Uri>) -> Unit = {},
-    /** 剪贴板图片粘贴芯片（渲染在待发图片条上方）。 */
-    clipboardChip: @Composable () -> Unit = {},
+    /** 页面拖放：外部应用拖入的 Uri（图片/视频/文件）或纯文本，由 ChatDetailScreen 分流。 */
+    onExternalContent: (List<android.net.Uri>, String?) -> Unit = { _, _ -> },
+    /** 长按粘贴拦截：剪贴板含图片时「粘贴」= 图片进待发条；返回 false 走默认文本粘贴。 */
+    onClipboardImagePaste: () -> Boolean = { false },
     onSendCustomEmoji: (CustomEmoji) -> Unit = {},
     onSendStickerPackEmoji: (packId: String, eId: String) -> Unit = { _, _ -> },
     onSendSuperEmoji: (SuperEmojiItem) -> Unit = {},
@@ -849,7 +849,9 @@ internal fun ChatDetailMaterial(
                     modifier = Modifier
                         .fillMaxSize()
                         .clip(sheetTopCorner)
-                        .background(MaterialTheme.colorScheme.surfaceContainer),
+                        .background(MaterialTheme.colorScheme.surfaceContainer)
+                        // 拖放目标挂页面内容根：厂商框架要求拖入区有接收者才放行跨应用拖拽。
+                        .then(chatMediaDropModifier(onExternalContent)),
                 ) {
                     Column(modifier = Modifier.fillMaxSize()) {
                     // 下拉加载更早消息：M3E 的 PullToRefreshBox（与消息列表页同一套加载动画）。
@@ -946,8 +948,7 @@ internal fun ChatDetailMaterial(
                     ChatComposerPanel(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                        .then(chatMediaDropModifier(onExternalMedia)),
+                            .fillMaxWidth(),
                         replyTarget = replyTarget,
                         onContentHeightChanged = { composerBarHeightPx = it },
                         onPanelHeightChanged = { panelHeightPx = it },
@@ -961,8 +962,7 @@ internal fun ChatDetailMaterial(
                                 }
                             },
                             pendingImages = {
-                                // 剪贴板图片芯片 + 待发送图片预览：放到引用条上方（无引用时也在输入栏上方）。
-                                clipboardChip()
+                                // 待发送图片预览：放到引用条上方（无引用时也在输入栏上方）。
                                 AnimatedPendingImageStrip(
                                     images = composer.pendingImages,
                                     onRemove = { composer.removePendingImage(it) },
@@ -984,6 +984,7 @@ internal fun ChatDetailMaterial(
                                     keyboardHeight = keyboardHeightState,
                                     inputFocusRequester = chatInputFocusRequester,
                                     onStartVoiceRecord = onStartVoiceRecord,
+                                    onClipboardImagePaste = onClipboardImagePaste,
                                 )
                             },
                             panel = {
@@ -2785,6 +2786,8 @@ private fun ChatInputBarMaterial(
     keyboardHeight: State<Dp>,
     inputFocusRequester: FocusRequester? = null,
     onStartVoiceRecord: () -> Unit = {},
+    /** 长按「粘贴」拦截：剪贴板含图片 → 图片进待发条；false = 默认文本粘贴。 */
+    onClipboardImagePaste: () -> Boolean = { false },
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val context = LocalContext.current
@@ -2826,6 +2829,15 @@ private fun ChatInputBarMaterial(
         }
     }
 
+    // 长按工具栏拦截：剪贴板含图片时「粘贴」= 图片进待发条（见 ImagePasteTextToolbar）。
+    val platformTextToolbar = androidx.compose.ui.platform.LocalTextToolbar.current
+    val imagePasteToolbar = androidx.compose.runtime.remember(platformTextToolbar, onClipboardImagePaste) {
+        ImagePasteTextToolbar(platformTextToolbar, onClipboardImagePaste)
+    }
+    // 包裹根布局给文本框提供拦截后的工具栏（块内不重排缩进）。
+    androidx.compose.runtime.CompositionLocalProvider(
+        androidx.compose.ui.platform.LocalTextToolbar provides imagePasteToolbar,
+    ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -3065,6 +3077,7 @@ private fun ChatInputBarMaterial(
                 modifier = Modifier.size(28.dp),
             )
         }
+    }
     }
 }
 

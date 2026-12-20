@@ -318,10 +318,10 @@ internal fun ChatDetailMiuix(
     hasMoreOlder: Boolean = true,
     onAttachAction: (ChatAttachAction) -> Unit = {},
     onCameraAction: (Boolean) -> Unit = {},
-    /** 输入区拖放：外部应用拖入的媒体 Uri（图片/视频/文件），由 ChatDetailScreen 分流发送。 */
-    onExternalMedia: (List<android.net.Uri>) -> Unit = {},
-    /** 剪贴板图片粘贴芯片（渲染在待发图片条上方）。 */
-    clipboardChip: @Composable () -> Unit = {},
+    /** 页面拖放：外部应用拖入的 Uri（图片/视频/文件）或纯文本，由 ChatDetailScreen 分流。 */
+    onExternalContent: (List<android.net.Uri>, String?) -> Unit = { _, _ -> },
+    /** 长按粘贴拦截：剪贴板含图片时「粘贴」= 图片进待发条；返回 false 走默认文本粘贴。 */
+    onClipboardImagePaste: () -> Boolean = { false },
     onSendCustomEmoji: (CustomEmoji) -> Unit = {},
     onSendStickerPackEmoji: (packId: String, eId: String) -> Unit = { _, _ -> },
     onSendSuperEmoji: (SuperEmojiItem) -> Unit = {},
@@ -739,7 +739,10 @@ internal fun ChatDetailMiuix(
     // 气泡/表情/附件长按菜单：LocalGlassMenu 下发给页面内触发方；host 放在页面 Box 末尾，
     // 位于 NavDisplay 内容层（返回处理器注册在页面处理器之后 → 返回先关菜单再退出页面）。
     CompositionLocalProvider(LocalGlassMenu provides glassMenu) {
-    Box(modifier = Modifier.fillMaxSize()) {
+    Box(modifier = Modifier
+        .fillMaxSize()
+        // 拖放目标挂页面根：厂商框架要求拖入区有接收者才放行跨应用拖拽。
+        .then(chatMediaDropModifier(onExternalContent))) {
     CompositionLocalProvider(
         LocalMessageMenuAction provides { action, menuMessage ->
             if (action == MessageMenuAction.ADD_TO_FAVORITE) {
@@ -1100,8 +1103,7 @@ internal fun ChatDetailMiuix(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .padding(start = contentStartPadding, end = contentEndPadding)
-            .then(chatMediaDropModifier(onExternalMedia)),
+                .padding(start = contentStartPadding, end = contentEndPadding),
             replyTarget = replyTarget,
             onContentHeightChanged = { composerBarHeightPx = it },
             onPanelHeightChanged = { panelHeightPx = it },
@@ -1115,8 +1117,7 @@ internal fun ChatDetailMiuix(
                             }
                         },
                         pendingImages = {
-                            // 剪贴板图片芯片 + 待发送图片预览：放到引用条上方（无引用时也在输入栏上方）。
-                            clipboardChip()
+                            // 待发送图片预览：放到引用条上方（无引用时也在输入栏上方）。
                             AnimatedPendingImageStrip(
                                 images = composer.pendingImages,
                                 onRemove = { composer.removePendingImage(it) },
@@ -1134,6 +1135,7 @@ internal fun ChatDetailMiuix(
                                 imeController = imeController,
                                 inputFocusRequester = chatInputFocusRequester,
                                 onStartVoiceRecord = onStartVoiceRecord,
+                                onClipboardImagePaste = onClipboardImagePaste,
                             )
                         },
                         panel = {
@@ -2746,6 +2748,8 @@ private fun ChatInputBarMiuix(
     imeController: ChatImeController,
     inputFocusRequester: FocusRequester? = null,
     onStartVoiceRecord: () -> Unit = {},
+    /** 长按「粘贴」拦截：剪贴板含图片 → 图片进待发条；false = 默认文本粘贴。 */
+    onClipboardImagePaste: () -> Boolean = { false },
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
@@ -2784,6 +2788,15 @@ private fun ChatInputBarMiuix(
         }
     }
 
+    // 长按工具栏拦截：剪贴板含图片时「粘贴」= 图片进待发条（见 ImagePasteTextToolbar）。
+    val platformTextToolbar = androidx.compose.ui.platform.LocalTextToolbar.current
+    val imagePasteToolbar = androidx.compose.runtime.remember(platformTextToolbar, onClipboardImagePaste) {
+        ImagePasteTextToolbar(platformTextToolbar, onClipboardImagePaste)
+    }
+    // 包裹根布局给文本框提供拦截后的工具栏（块内不重排缩进）。
+    androidx.compose.runtime.CompositionLocalProvider(
+        androidx.compose.ui.platform.LocalTextToolbar provides imagePasteToolbar,
+    ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -3012,6 +3025,7 @@ private fun ChatInputBarMiuix(
                 )
             }
         }
+    }
     }
 }
 
