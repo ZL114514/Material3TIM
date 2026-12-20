@@ -2727,19 +2727,44 @@ private fun decodeImageSize(file: File): Pair<Int, Int> = runCatching {
 // ─────────────── 输入区外部内容：拖放 & 剪贴板图片粘贴 ───────────────
 
 /**
- * 聊天页拖放目标：接受带 Uri 或文本的拖入。Uri 走媒体分流，纯文本追加进输入框。
- * 目标应挂在页面根：厂商（荣耀 HnContentReg 等）只在拖入区有接收者时才允许跨应用拖放，
- * 挂在底部输入栏时拖到列表区域会直接被系统判「不支持拖拽」。
+ * 聊天页拖放目标：**无条件声明可接收**——厂商框架（荣耀 HnContentReg 等）要求拖入区有
+ * 接收者才放行跨应用拖拽，且部分厂商拖拽 DRAG_STARTED 时不带 ClipData，不能拿它当门槛。
+ * [onHoverChanged]：拖影进入/离开页面（输入框变色提示「可放到这」）。
+ * 全事件日志（tag Material3Tim，前缀 chat-drop:），用于定位拖拽事件是否到达本页。
  */
 @Composable
-internal fun chatMediaDropModifier(onExternalContent: (List<Uri>, String?) -> Unit): Modifier {
-    // onDrop 是普通回调，Activity 需在组合期捕获。
+internal fun chatMediaDropModifier(
+    onExternalContent: (List<Uri>, String?) -> Unit,
+    onHoverChanged: (Boolean) -> Unit = {},
+): Modifier {
+    // onDrop 等是普通回调，Activity 需在组合期捕获。
     val activity = LocalContext.current as? android.app.Activity
     val target = remember {
         object : DragAndDropTarget {
+            override fun onStarted(event: DragAndDropEvent) {
+                Log.d("Material3Tim", "chat-drop: started ${clipInfoSafe(event)}")
+            }
+
+            override fun onEntered(event: DragAndDropEvent) {
+                Log.d("Material3Tim", "chat-drop: entered")
+                onHoverChanged(true)
+            }
+
+            override fun onExited(event: DragAndDropEvent) {
+                Log.d("Material3Tim", "chat-drop: exited")
+                onHoverChanged(false)
+            }
+
+            override fun onEnded(event: DragAndDropEvent) {
+                Log.d("Material3Tim", "chat-drop: ended")
+                onHoverChanged(false)
+            }
+
             override fun onDrop(event: DragAndDropEvent): Boolean {
                 val dragEvent = event.toAndroidDragEvent()
-                val clip = dragEvent?.clipData ?: return false
+                val clip = dragEvent?.clipData
+                Log.d("Material3Tim", "chat-drop: drop ${clipInfoSafe(event)}")
+                if (clip == null) return false
                 val uris = (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
                 val text = (0 until clip.itemCount)
                     .map { clip.getItemAt(it).coerceToText(null) }
@@ -2756,10 +2781,19 @@ internal fun chatMediaDropModifier(onExternalContent: (List<Uri>, String?) -> Un
         }
     }
     return Modifier.dragAndDropTarget(
-        // 只要有 ClipData 就声明可接收（系统据此显示可放置状态，厂商框架尤其依赖这个）。
-        shouldStartDragAndDrop = { event -> event.toAndroidDragEvent()?.clipData != null },
+        shouldStartDragAndDrop = { event ->
+            Log.d("Material3Tim", "chat-drop: shouldStart ${clipInfoSafe(event)}")
+            true
+        },
         target = target,
     )
+}
+
+private fun clipInfoSafe(event: DragAndDropEvent): String {
+    val clip = runCatching { event.toAndroidDragEvent()?.clipData }.getOrNull() ?: return "clip=null"
+    val desc = clip.description
+    val mimes = (0 until desc.mimeTypeCount).joinToString { desc.getMimeType(it) }
+    return "items=${clip.itemCount} mime=[$mimes] firstUri=${clip.getItemAt(0)?.uri}"
 }
 
 /** 剪贴板是否含图片：只读 primaryClipDescription，不触发系统「已粘贴」提示。 */

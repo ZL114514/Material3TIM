@@ -370,6 +370,8 @@ internal fun ChatDetailMaterial(
     // 右下角浮动按钮（@我 / 回到最底部）：输入栏 + 面板整体高度（用于让按钮贴输入栏上方）。
     // 右下角浮动按钮层：底部距离 = 输入栏高度 + margin（与右侧 margin 相同）。
     var composerBarHeightPx by remember { mutableIntStateOf(0) }
+    // 拖放悬停：拖影进入页面时输入框高亮（「可放到这」状态）。
+    var mediaDragHover by remember { mutableStateOf(false) }
     // 引用条高度：显示时浮动按钮整体上移，避免挡住引用内容。
     var replyBarHeightPx by remember { mutableIntStateOf(0) }
     // 表情/附件面板高度：面板像键盘一样把整块内容（聊天记录 + 输入栏）向上顶，而不是压缩列表高度。
@@ -851,7 +853,7 @@ internal fun ChatDetailMaterial(
                         .clip(sheetTopCorner)
                         .background(MaterialTheme.colorScheme.surfaceContainer)
                         // 拖放目标挂页面内容根：厂商框架要求拖入区有接收者才放行跨应用拖拽。
-                        .then(chatMediaDropModifier(onExternalContent)),
+                        .then(chatMediaDropModifier(onExternalContent) { mediaDragHover = it }),
                 ) {
                     Column(modifier = Modifier.fillMaxSize()) {
                     // 下拉加载更早消息：M3E 的 PullToRefreshBox（与消息列表页同一套加载动画）。
@@ -985,6 +987,7 @@ internal fun ChatDetailMaterial(
                                     inputFocusRequester = chatInputFocusRequester,
                                     onStartVoiceRecord = onStartVoiceRecord,
                                     onClipboardImagePaste = onClipboardImagePaste,
+                                    mediaDragHover = mediaDragHover,
                                 )
                             },
                             panel = {
@@ -2788,6 +2791,8 @@ private fun ChatInputBarMaterial(
     onStartVoiceRecord: () -> Unit = {},
     /** 长按「粘贴」拦截：剪贴板含图片 → 图片进待发条；false = 默认文本粘贴。 */
     onClipboardImagePaste: () -> Boolean = { false },
+    /** 拖放悬停：输入胶囊高亮提示「可放到这」。 */
+    mediaDragHover: Boolean = false,
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val context = LocalContext.current

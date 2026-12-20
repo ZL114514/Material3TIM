@@ -48,6 +48,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.scrollBy
@@ -371,6 +372,8 @@ internal fun ChatDetailMiuix(
     val hasEmojiSource = remember { AppDataSources.emojiSource != null }
     // 右下角浮动按钮（@我 / 回到最底部）：输入栏 + 面板整体高度（用于让按钮贴输入栏上方）。
     var composerBarHeightPx by remember { mutableIntStateOf(0) }
+    // 拖放悬停：拖影进入页面时输入框高亮（「可放到这」状态）。
+    var mediaDragHover by remember { mutableStateOf(false) }
     // 实测玻璃顶栏高度：PullToRefresh 的 header 必须画在顶栏下方，否则会被顶栏/内容背景覆盖。
     var topBarHeightPx by remember { mutableIntStateOf(0) }
     // 引用条高度：显示时浮动按钮整体上移，避免挡住引用内容。
@@ -742,7 +745,7 @@ internal fun ChatDetailMiuix(
     Box(modifier = Modifier
         .fillMaxSize()
         // 拖放目标挂页面根：厂商框架要求拖入区有接收者才放行跨应用拖拽。
-        .then(chatMediaDropModifier(onExternalContent))) {
+        .then(chatMediaDropModifier(onExternalContent) { mediaDragHover = it })) {
     CompositionLocalProvider(
         LocalMessageMenuAction provides { action, menuMessage ->
             if (action == MessageMenuAction.ADD_TO_FAVORITE) {
@@ -1136,6 +1139,7 @@ internal fun ChatDetailMiuix(
                                 inputFocusRequester = chatInputFocusRequester,
                                 onStartVoiceRecord = onStartVoiceRecord,
                                 onClipboardImagePaste = onClipboardImagePaste,
+                                mediaDragHover = mediaDragHover,
                             )
                         },
                         panel = {
@@ -2750,6 +2754,8 @@ private fun ChatInputBarMiuix(
     onStartVoiceRecord: () -> Unit = {},
     /** 长按「粘贴」拦截：剪贴板含图片 → 图片进待发条；false = 默认文本粘贴。 */
     onClipboardImagePaste: () -> Boolean = { false },
+    /** 拖放悬停：输入胶囊高亮提示「可放到这」。 */
+    mediaDragHover: Boolean = false,
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
@@ -2857,6 +2863,14 @@ private fun ChatInputBarMiuix(
                         Modifier
                             .clip(RoundedCornerShape(22.dp))
                             .background(colorScheme.surfaceContainerHigh)
+                    },
+                )
+                // 拖放悬停：主题色描边高亮「可放到这」。
+                .then(
+                    if (mediaDragHover) {
+                        Modifier.border(2.dp, colorScheme.primary, RoundedCornerShape(22.dp))
+                    } else {
+                        Modifier
                     },
                 )
                 .padding(start = 14.dp, end = 2.dp),
