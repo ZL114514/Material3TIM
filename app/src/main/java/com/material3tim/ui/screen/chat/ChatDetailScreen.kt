@@ -143,11 +143,12 @@ fun ChatDetailScreen(
     }
 
     val resolvedChat = chat
+    val paneOnBack = LocalChatDetailPaneOnBack.current
     if (resolvedChat == null) {
         ChatDetailPlaceholder(
             loading = loading,
             failed = failed,
-            onBack = { navigator.pop() },
+            onBack = { if (paneOnBack != null) paneOnBack() else navigator.pop() },
             onRetry = { retryTick += 1 },
         )
         return
@@ -351,6 +352,8 @@ private fun ChatDetailContent(
     val context = androidx.compose.ui.platform.LocalContext.current
     val focusManager = LocalFocusManager.current
     val view = LocalView.current
+    // 双栏模式下本页不是独立路由：返回 = 清空选中（pane 回到空态），不 pop 返回栈。
+    val paneOnBack = LocalChatDetailPaneOnBack.current
     // IME 补丁统一收敛到 ChatImeController（行为基线 v0.5.188），页面只做 attach/clearFocus/通知。
     val imeController = remember { ChatImeController(context) }
     androidx.compose.runtime.SideEffect { imeController.attach(view) }
@@ -360,8 +363,8 @@ private fun ChatDetailContent(
     // 标题返回：清焦点 + 收起 IME 后 pop（系统返回手势由系统先收键盘，不特殊处理）。
     val onBack: () -> Unit = {
         clearInputFocus()
-        imeController.hideIme("title-back")
-        navigator.pop()
+        imeController.hideIme(if (paneOnBack != null) "pane-back" else "title-back")
+        if (paneOnBack != null) paneOnBack() else navigator.pop()
     }
 
     val meName = stringResource(R.string.chat_sender_me)
@@ -378,7 +381,10 @@ private fun ChatDetailContent(
     // 横滑退出/任何 pop：本页不再是返回栈栈顶时立即收键盘（早于 dispose，覆盖横滑 dismiss 过渡动画），
     // 标题返回/系统返回同样经过此路径；再次压栈（如打开聊天信息页）时也会收起键盘，行为符合预期。
     val currentTopRoute = navigator.current()
-    val isTopChatRoute = currentTopRoute is Route.ChatDetail && currentTopRoute.chatId == chatId
+    // 双栏模式下详情常驻 Main 页（不占返回栈），压栈页（聊天信息等）会整页盖住 Main 使 pane 销毁，
+    // 因此 pane 内恒视为「栈顶」，避免组合期误触发 onRouteLeaving 收起输入法。
+    val isTopChatRoute = paneOnBack != null ||
+        (currentTopRoute is Route.ChatDetail && currentTopRoute.chatId == chatId)
     LaunchedEffect(isTopChatRoute) {
         if (!isTopChatRoute) {
             clearInputFocus()
@@ -2253,6 +2259,12 @@ internal class ChatListScrollState {
 }
 
 internal val LocalChatListScrollState = compositionLocalOf<ChatListScrollState?> { null }
+
+/**
+ * 宽屏双栏模式：非空表示本 ChatDetail 渲染在消息页右侧栏（而非独立路由页），
+ * 顶栏返回 = 清空选中（由 ChatPager 提供），返回栈语义保持 [Route.Main] 不变。
+ */
+val LocalChatDetailPaneOnBack = compositionLocalOf<(() -> Unit)?> { null }
 
 /** 当前聊天是否是 DataLine 设备会话（0=普通；1/2/3/4 见 DataLine）。聊天消息头像据此渲染设备图标。 */
 internal val LocalChatDataLineKind = androidx.compose.runtime.staticCompositionLocalOf { 0 }
