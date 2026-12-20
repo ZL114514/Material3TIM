@@ -36,6 +36,7 @@ import com.material3tim.ui.LocalUiMode
 import com.material3tim.ui.UiMode
 import com.material3tim.ui.navigation3.LocalNavigator
 import com.material3tim.ui.navigation3.Route
+import com.material3tim.ui.screen.chat.openChatDetail
 import com.material3tim.ui.screen.chat.GroupMemberRole
 import com.material3tim.ui.screen.chat.canOperateMember
 import kotlinx.coroutines.Dispatchers
@@ -246,7 +247,7 @@ fun ContactDetailScreen(
         pageDetail.chatId.ifBlank { chatId }.ifBlank { pageDetail.contact.id }
     }
     val onSendMessage: () -> Unit = {
-        if (targetChatId.isNotBlank()) navigator.push(Route.ChatDetail(targetChatId))
+        if (targetChatId.isNotBlank()) openChatDetail(navigator, targetChatId)
     }
     val onAddFriend: () -> Unit = {
         navigator.push(

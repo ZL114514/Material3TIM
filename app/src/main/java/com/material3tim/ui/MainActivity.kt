@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBars
@@ -92,6 +93,7 @@ import com.material3tim.data.source.AppDataSources
 import com.material3tim.ui.component.LocalImageCache
 import com.material3tim.ui.screen.profile.clearChannelWebAuthState
 import com.material3tim.ui.component.bottombar.BottomBar
+import com.material3tim.ui.component.bottombar.BottomBarStyle
 import top.yukonga.miuix.kmp.theme.MiuixTheme as MiuixThemeColors
 import com.material3tim.ui.component.material.OffsetAnchoredExpressiveMenu
 import com.material3tim.ui.component.miuix.glass.GlassMenuEntry
@@ -99,7 +101,6 @@ import com.material3tim.ui.component.miuix.glass.GlassMenuHost
 import com.material3tim.ui.component.miuix.glass.GlassMenuState
 import top.yukonga.miuix.kmp.glass.glassPopupAnchor
 import top.yukonga.miuix.kmp.glass.rememberGlassPopupAnchor
-import com.material3tim.ui.component.bottombar.LauncherFloatingBottomBar
 import com.material3tim.ui.component.bottombar.MainPagerState
 import com.material3tim.ui.component.bottombar.NavigationBadgeState
 import com.material3tim.ui.component.bottombar.SideRail
@@ -130,9 +131,8 @@ import com.material3tim.ui.screen.profile.WalletScreen
 import com.material3tim.ui.screen.settings.SettingPager
 import com.material3tim.ui.theme.LocalColorMode
 import com.material3tim.ui.theme.LocalEnableBlur
-import com.material3tim.ui.theme.LocalEnableFloatingBottomBar
+import com.material3tim.ui.theme.LocalBottomBarStyle
 import com.material3tim.ui.theme.LocalEnableFloatingBottomBarBlur
-import com.material3tim.ui.theme.LocalEnableLauncherFloatingToolbar
 import com.material3tim.ui.theme.LocalEnableNavigationBadge
 import com.material3tim.ui.theme.LocalShowNavigationBar
 import com.material3tim.ui.theme.M3TimTheme
@@ -225,17 +225,15 @@ fun MainScreen(
 ) {
     val navController = LocalNavigator.current
     val enableBlur = LocalEnableBlur.current
-    val enableFloatingBottomBar = LocalEnableFloatingBottomBar.current
+    val bottomBarStyle = BottomBarStyle.fromValue(LocalBottomBarStyle.current)
     val enableFloatingBottomBarBlur = LocalEnableFloatingBottomBarBlur.current
-    // Launcher3 悬浮底栏是 M3E 专属（Miuix 使用自己的底栏体系）。
-    val enableLauncherFloatingToolbar =
-        LocalEnableLauncherFloatingToolbar.current && LocalUiMode.current == UiMode.Material
+    // 悬浮风格（悬浮Miuix/悬浮MD/悬浮iOS-like）宽屏时不切侧栏，保持悬浮底栏。
+    val floatingBottomBar = bottomBarStyle.value >= BottomBarStyle.MiuixFloating.value
     val uiMode = LocalUiMode.current
     // 「显示底栏」关闭：底栏和宽屏侧栏都不渲染（内容 bottom padding 由 Scaffold insets 自然给出）。
     // 该设置只属于 Miuix 设置页（M3E 保持自己的底栏不变，避免切到 M3E 后无法从 M3E 设置页改回）。
     val showNavigationBar = LocalShowNavigationBar.current || uiMode == UiMode.Material
-    val useNavigationRail = useNavigationRail(enableFloatingBottomBar) &&
-        showNavigationBar && !enableLauncherFloatingToolbar
+    val useNavigationRail = useNavigationRail(floatingBottomBar) && showNavigationBar
     val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { MainPagerConfig.PAGE_COUNT })
     val mainPagerState = rememberMainPagerState(
         pagerState = pagerState,
@@ -291,6 +289,8 @@ fun MainScreen(
             LiveContacts.update(null)
             ChatMessagePreviewCache.clear()
             LocalImageCache.clear()
+            // 清掉双栏里旧账号的选中会话，避免切号后详情栏还渲染旧账号聊天。
+            com.material3tim.ui.screen.chat.ChatPaneState.clear()
             // 频道 WebView 的 Cookie/localStorage 必须清掉，否则切号后仍用旧账号身份。
             clearChannelWebAuthState()
             withContext(Dispatchers.IO) {
@@ -392,12 +392,11 @@ fun MainScreen(
         UiMode.Material -> MaterialTheme.colorScheme.surface
         UiMode.Miuix -> MiuixTheme.colorScheme.surface
     }
-    // 全局 blurBackdrop 只服务于 Miuix「标准」底栏的磨砂（BottomBarMiuix 的 BlurredBar）。
-    // M3E 底栏不使用它；Miuix 浮动底栏（Glass/iOS-like/Original）用页面/悬浮栏自己的 backdrop。
-    // 之前无条件录制：只要用户开了「模糊」，M3E/Miuix 首页 pager 内容就会被整层录制进
-    // GraphicsLayer（滚动时每帧重录），是首页滑动卡顿的主要来源之一。
+    // 全局 blurBackdrop 只服务于「底栏 Miuix」标准底栏的磨砂（BottomBarMiuix 的 BlurredBar）。
+    // 悬浮风格用页面/悬浮栏自己的 backdrop；之前无条件录制会把 pager 整层录进 GraphicsLayer，
+    // 是首页滑动卡顿的主要来源之一。
     val blurBackdrop = rememberBlurBackdrop(
-        enableBlur && uiMode == UiMode.Miuix && !enableFloatingBottomBar,
+        enableBlur && uiMode == UiMode.Miuix && bottomBarStyle == BottomBarStyle.MiuixStandard,
     )
 
     val backdrop = rememberLayerBackdrop(backgroundColor = surfaceColor)
@@ -439,7 +438,7 @@ fun MainScreen(
                             enabled = true,
                         )
                         .then(
-                            if (enableFloatingBottomBar && enableFloatingBottomBarBlur) {
+                            if (floatingBottomBar && enableFloatingBottomBarBlur) {
                                 Modifier.layerBackdrop(backdrop)
                             } else Modifier
                         ),
@@ -506,22 +505,30 @@ fun MainScreen(
             // innerPadding 底部退化为系统导航栏 inset，页面内容 bottom padding 随之为 0。
             val bottomBar = @Composable {
                 if (showNavigationBar) {
-                    if (enableLauncherFloatingToolbar) {
-                        // Launcher3 微件页同款可滚动悬浮底栏（Material3 FloatingToolbar 风格）。
-                        Box(modifier = Modifier.fillMaxWidth()) {
-                            LauncherFloatingBottomBar(
-                                navigationBadge = navigationBadge,
-                                selectedPage = mainPagerState.selectedPage,
-                                onSelectPage = { mainPagerState.animateToPage(it) },
-                                modifier = Modifier.align(Alignment.BottomCenter),
-                                onProfileLongPress = onProfileLongPress,
-                            )
+                    // 宽屏双栏 + 悬浮风格：悬浮底栏固定在左侧列表栏宽度内（不横跨右侧详情栏）；
+                    // 栏宽由 ChatPager 发布（双栏未激活时为 null，全宽展示）。
+                    val paneListWidth = com.material3tim.ui.screen.chat.ChatPaneState.listPaneWidth
+                    if (paneListWidth != null) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .width(paneListWidth),
+                        ) {
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                                BottomBar(
+                                    style = bottomBarStyle,
+                                    blurBackdrop = blurBackdrop,
+                                    backdrop = backdrop,
+                                    navigationBadge = navigationBadge,
+                                    modifier = Modifier.align(Alignment.BottomCenter),
+                                    onProfileLongPress = onProfileLongPress,
+                                )
+                            }
                         }
                     } else {
-                        Box(
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
+                        Box(modifier = Modifier.fillMaxWidth()) {
                             BottomBar(
+                                style = bottomBarStyle,
                                 blurBackdrop = blurBackdrop,
                                 backdrop = backdrop,
                                 navigationBadge = navigationBadge,

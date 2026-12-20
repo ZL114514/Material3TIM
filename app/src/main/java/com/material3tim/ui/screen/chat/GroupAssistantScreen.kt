@@ -106,7 +106,7 @@ fun GroupAssistantScreen(
             }
         }
     } else {
-        { group -> navigator.push(Route.ChatDetail(group.id)) }
+        { group -> openChatDetail(navigator, group.id) }
     }
     val onRetry: () -> Unit = { refreshTick += 1 }
 

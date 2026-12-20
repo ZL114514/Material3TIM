@@ -19,12 +19,11 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -76,16 +75,16 @@ fun ChatPager(
         }
     }
 
-    // 双栏选中会话：rememberSaveable 保证折叠/旋转等窗口尺寸变化后选中不丢。
+    // 双栏选中会话走全局 ChatPaneState（全局搜索/资料页/群助手等兄弟页面也能写入右侧栏）。
     val splitPane = shouldShowSplitPane()
-    var paneChatId by rememberSaveable { mutableStateOf<String?>(null) }
+    val paneSelection = ChatPaneState.selection
     val actions = ChatActions(
         onRefresh = viewModel::onRefresh,
         onSearchTextChange = viewModel::updateSearchText,
         onSearchStatusChange = viewModel::updateSearchStatus,
         onClearSearch = viewModel::clearSearch,
         onOpenChat = { chatId ->
-            if (splitPane) paneChatId = chatId else navigator.push(Route.ChatDetail(chatId))
+            if (splitPane) ChatPaneState.open(chatId) else navigator.push(Route.ChatDetail(chatId))
         },
         onCreateGroup = { navigator.push(Route.CreateGroup) },
         onAddFriend = { navigator.push(Route.AddFriend) },
@@ -97,7 +96,7 @@ fun ChatPager(
         onListScrollStateChange = viewModel::setListScrollInProgress,
     )
 
-    val paneSelectedChatId = if (splitPane) paneChatId else null
+    val paneSelectedChatId = if (splitPane) paneSelection?.chatId else null
     val listContent: @Composable () -> Unit = {
         when (LocalUiMode.current) {
             UiMode.Miuix -> ChatPagerMiuix(
@@ -117,30 +116,37 @@ fun ChatPager(
     }
 
     if (!splitPane) {
+        SideEffect { ChatPaneState.updateListPaneWidth(null) }
         listContent()
         return
     }
 
     CompositionLocalProvider(
         // 双栏详情的返回 = 清空选中；ChatDetailScreen 内部据此跳过 pop 返回栈。
-        LocalChatDetailPaneOnBack provides { paneChatId = null },
+        LocalChatDetailPaneOnBack provides { ChatPaneState.clear() },
     ) {
         Row(modifier = Modifier.fillMaxSize()) {
             BoxWithConstraints(modifier = Modifier.fillMaxHeight()) {
                 // 列表栏宽度：约 1/3，上限 480dp（超宽屏不为列表浪费空间）。
                 val listWidth = (maxWidth * 0.34f).coerceIn(280.dp, 480.dp)
+                // 发布列表栏宽度：悬浮底栏在双栏时固定到列表栏内（组合后写入，避免组合期状态写）。
+                SideEffect { ChatPaneState.updateListPaneWidth(listWidth) }
                 Box(modifier = Modifier.width(listWidth)) {
                     listContent()
                 }
             }
             ChatPaneDivider()
             Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                val selectedId = paneChatId
+                val selected = paneSelection
                 // 只在消息页可见时渲染详情：切到联系人/我的时销毁 pane（清 currentChatId/停语音），
                 // 通知抑制语义与整页聊天一致。
-                if (selectedId != null && isCurrentPage) {
-                    key(selectedId) {
-                        ChatDetailScreen(chatId = selectedId)
+                if (selected != null && isCurrentPage) {
+                    key(selected) {
+                        ChatDetailScreen(
+                            chatId = selected.chatId,
+                            jumpToSeq = selected.jumpToSeq,
+                            jumpToMsgId = selected.jumpToMsgId,
+                        )
                     }
                 } else {
                     ChatPaneEmptyState()

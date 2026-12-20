@@ -105,15 +105,12 @@ import com.material3tim.ui.screen.profile.WalletScreen
 import com.material3tim.ui.screen.settings.SettingPager
 import com.material3tim.ui.theme.LocalColorMode
 import com.material3tim.ui.theme.LocalEnableBlur
-import com.material3tim.ui.theme.LocalEnableFloatingBottomBar
+import com.material3tim.ui.theme.LocalBottomBarStyle
 import com.material3tim.ui.theme.LocalEnableFloatingBottomBarBlur
-import com.material3tim.ui.theme.LocalEnableLauncherFloatingToolbar
 import com.material3tim.ui.theme.LocalEnableNavigationBadge
 import com.material3tim.ui.theme.LocalShowNavigationBar
 import com.material3tim.ui.theme.LocalShowTopAppBar
 import com.material3tim.ui.theme.LocalTopAppBarStyle
-import com.material3tim.ui.theme.LocalFloatingNavigationBarPosition
-import com.material3tim.ui.theme.LocalFloatingNavigationBarStyle
 import com.material3tim.ui.theme.LocalNavigationBarMode
 import com.material3tim.ui.theme.M3TimTheme
 import com.material3tim.ui.util.rememberBlurBackdrop
@@ -167,7 +164,8 @@ fun M3TimRoot(
         LaunchedEffect(pendingChatId) {
             val id = pendingChatId ?: return@LaunchedEffect
             com.material3tim.data.source.NavigationRequests.consume(id)
-            navigator.push(Route.ChatDetail(id))
+            // 宽屏双栏：通知点击直接落到右侧详情栏；窄屏压栈整页聊天。
+            com.material3tim.ui.screen.chat.openChatDetail(navigator, id)
         }
         // 前后台状态（通知/后台提醒用来判断是否需要在通知栏提醒）。
         val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
@@ -190,6 +188,16 @@ fun M3TimRoot(
         val density = remember(systemDensity, uiState.pageScale) {
             Density(systemDensity.density * uiState.pageScale, systemDensity.fontScale)
         }
+        // 窗口度量快照：供非组合上下文（点击回调/通知深链）判断宽屏双栏。
+        val windowInfo = androidx.compose.ui.platform.LocalWindowInfo.current
+        val windowDensity = androidx.compose.ui.platform.LocalResources.current.displayMetrics.density
+        androidx.compose.runtime.SideEffect {
+            com.material3tim.ui.screen.chat.AppWindowMetrics.update(
+                widthPx = windowInfo.containerSize.width,
+                heightPx = windowInfo.containerSize.height,
+                density = windowDensity,
+            )
+        }
 
         CompositionLocalProvider(
             LocalUriHandler provides object : UriHandler {
@@ -206,16 +214,13 @@ fun M3TimRoot(
             LocalDensity provides density,
             LocalColorMode provides appSettings.colorMode.value,
             LocalEnableBlur provides uiState.enableBlur,
-            LocalEnableFloatingBottomBar provides uiState.enableFloatingBottomBar,
+            LocalBottomBarStyle provides uiState.bottomBarStyle,
             LocalEnableFloatingBottomBarBlur provides uiState.enableFloatingBottomBarBlur,
-            LocalEnableLauncherFloatingToolbar provides uiState.enableLauncherFloatingToolbar,
             LocalEnableNavigationBadge provides uiState.enableNavigationBadge,
             LocalShowTopAppBar provides uiState.showTopAppBar,
             LocalTopAppBarStyle provides uiState.topAppBarStyle,
             LocalShowNavigationBar provides uiState.showNavigationBar,
             LocalNavigationBarMode provides uiState.navigationBarMode,
-            LocalFloatingNavigationBarStyle provides uiState.floatingNavigationBarStyle,
-            LocalFloatingNavigationBarPosition provides uiState.floatingNavigationBarPosition,
             LocalUiMode provides uiMode,
             com.material3tim.ui.theme.LocalMonetContext provides monetContext,
             androidx.activity.compose.LocalActivityResultRegistryOwner provides

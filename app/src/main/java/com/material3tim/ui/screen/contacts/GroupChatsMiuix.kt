@@ -43,6 +43,7 @@ import com.material3tim.ui.component.miuix.hyper.HyperTopAppBar
 import com.material3tim.ui.component.miuix.hyper.groupedCardItems
 import com.material3tim.ui.navigation3.LocalNavigator
 import com.material3tim.ui.navigation3.Route
+import com.material3tim.ui.screen.chat.openChatDetail
 import com.material3tim.ui.theme.LocalEnableBlur
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
@@ -146,7 +147,7 @@ fun GroupChatsMiuix(groupChats: List<ChatItem>) {
                             CardItem(chat.id) {
                                 GroupChatRowMiuix(
                                     chat = chat,
-                                    onClick = { navigator.push(Route.ChatDetail(chat.id)) },
+                                    onClick = { openChatDetail(navigator, chat.id) },
                                 )
                             }
                         },

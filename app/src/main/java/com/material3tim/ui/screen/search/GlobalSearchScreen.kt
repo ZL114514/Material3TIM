@@ -23,6 +23,7 @@ import com.material3tim.ui.component.ChatAvatar
 import com.material3tim.ui.UiMode
 import com.material3tim.ui.navigation3.LocalNavigator
 import com.material3tim.ui.navigation3.Route
+import com.material3tim.ui.screen.chat.openChatDetail
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -100,13 +101,7 @@ fun GlobalSearchScreen() {
     // 点击消息：进聊天详情页并用 jumpToSeq/jumpToMsgId 定位到该条消息。
     val onOpenMessage: (GlobalSearchMessage) -> Unit = { message ->
         keyboardController?.hide()
-        navigator.push(
-            Route.ChatDetail(
-                chatId = message.chatId,
-                jumpToSeq = message.msgSeq,
-                jumpToMsgId = message.msgId,
-            ),
-        )
+        openChatDetail(navigator, message.chatId, jumpToSeq = message.msgSeq, jumpToMsgId = message.msgId)
     }
     val onOpenContact: (ContactItem) -> Unit = { contact ->
         keyboardController?.hide()
@@ -114,7 +109,7 @@ fun GlobalSearchScreen() {
     }
     val onOpenGroup: (ChatItem) -> Unit = { group ->
         keyboardController?.hide()
-        navigator.push(Route.ChatDetail(chatId = group.id))
+        openChatDetail(navigator, group.id)
     }
 
     when (LocalUiMode.current) {

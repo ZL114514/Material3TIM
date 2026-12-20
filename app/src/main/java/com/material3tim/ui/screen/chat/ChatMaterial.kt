@@ -216,13 +216,7 @@ fun ChatPagerMaterial(
     val homeKeyboardController = LocalSoftwareKeyboardController.current
     val onOpenSearchMessage: (GlobalSearchMessage) -> Unit = { message ->
         homeKeyboardController?.hide()
-        navigator.push(
-            Route.ChatDetail(
-                chatId = message.chatId,
-                jumpToSeq = message.msgSeq,
-                jumpToMsgId = message.msgId,
-            ),
-        )
+        openChatDetail(navigator, message.chatId, jumpToSeq = message.msgSeq, jumpToMsgId = message.msgId)
     }
     val onOpenSearchContact: (ContactItem) -> Unit = { contact ->
         homeKeyboardController?.hide()
@@ -346,7 +340,7 @@ fun ChatPagerMaterial(
                                 onOpenGroup = { group ->
                                     closeSearch()
                                     homeKeyboardController?.hide()
-                                    navigator.push(Route.ChatDetail(chatId = group.id))
+                                    openChatDetail(navigator, group.id)
                                 },
                             )
                         }

@@ -8,6 +8,7 @@
 package com.material3tim.ui.component.bottombar
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.expandIn
@@ -56,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastFold
 import androidx.compose.ui.util.fastForEachIndexed
 import androidx.compose.ui.util.fastMap
+import androidx.compose.ui.util.fastMapIndexed
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
@@ -74,10 +76,13 @@ private fun ScrollableFloatingToolbar(
     val scrollState = rememberScrollState()
     Surface(
         // 与 Launcher3 WidgetPickerColors.toolbarBackground 一致。
+        // 未选中项不保留图标宽度后，切换选中项时工具条总宽会变化：用 animateContentSize 平滑过渡。
         color = MaterialTheme.colorScheme.surfaceBright,
         shadowElevation = shadowElevation,
         shape = shape,
-        modifier = modifier.wrapContentSize(align = Alignment.Center),
+        modifier = modifier
+            .wrapContentSize(align = Alignment.Center)
+            .animateContentSize(),
     ) {
         ScrollableTabsLayout(
             tabs = tabs,
@@ -117,16 +122,22 @@ private fun ScrollableTabsLayout(
         val edgePaddingPx = edgePadding.roundToPx()
         val minTabWidthPx = minTabWidth.roundToPx()
         val layoutHeightPx = tabMeasurables.maxIntrinsicHeight()
-        val tabConstraints = constraints.copy(
-            minWidth = minTabWidthPx,
-            minHeight = layoutHeightPx,
-            maxHeight = layoutHeightPx,
-        )
-        val tabPlaceables = tabMeasurables.fastMap { it.measure(tabConstraints) }
+        // 只有选中项保留 minTabWidth（图标 + 文字的宽度）；未选中项只有文字，
+        // 不再为其保留图标的占位宽度（min 0，宽度贴合文字内容）。
+        val tabPlaceables = tabMeasurables.fastMapIndexed { index, measurable ->
+            val minWidth = if (index == selectedTabIndex) minTabWidthPx else 0
+            measurable.measure(
+                constraints.copy(
+                    minWidth = minWidth,
+                    minHeight = layoutHeightPx,
+                    maxHeight = layoutHeightPx,
+                ),
+            )
+        }
         val (accumulatedWidthPx, tabPositions) =
             tabPlaceables.fold(Pair(edgePaddingPx, mutableListOf<TabPosition>())) { acc, placeable ->
                 val (accumulated, positions) = acc
-                val tabWidthPx = maxOf(minTabWidthPx, placeable.width)
+                val tabWidthPx = maxOf(if (positions.size == selectedTabIndex) minTabWidthPx else 0, placeable.width)
                 positions.add(TabPosition(leftPx = accumulated, widthPx = tabWidthPx))
                 Pair(accumulated + tabWidthPx, positions)
             }

@@ -3,6 +3,7 @@ package com.material3tim.ui.util
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalWindowInfo
+import com.material3tim.ui.screen.chat.isSplitPaneWidth
 
 @Composable
 fun shouldShowSplitPane(): Boolean {
@@ -10,5 +11,5 @@ fun shouldShowSplitPane(): Boolean {
     val deviceDensity = LocalResources.current.displayMetrics.density
     val widthDp = windowInfo.containerSize.width / deviceDensity
     val heightDp = windowInfo.containerSize.height / deviceDensity
-    return widthDp >= 840f || (widthDp >= 600f && heightDp / widthDp < 1.2f)
+    return isSplitPaneWidth(widthDp, heightDp)
 }

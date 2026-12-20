@@ -1366,8 +1366,9 @@ private fun ChatDetailContent(
         when {
             message.isMe -> Unit
             chat.dataLineKind != 0 -> Unit
-            chat.isGroup && uid.isNotBlank() -> navigator.push(Route.ChatDetail("tim_1_$uid"))
-            else -> navigator.push(Route.ChatDetail(chat.id))
+            // 宽屏双栏：pane 内点头像直接换右侧栏会话；窄屏压栈整页。
+            chat.isGroup && uid.isNotBlank() -> openChatDetail(navigator, "tim_1_$uid")
+            else -> openChatDetail(navigator, chat.id)
         }
     }
 
