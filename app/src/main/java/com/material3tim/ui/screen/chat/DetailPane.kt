@@ -1,8 +1,16 @@
 package com.material3tim.ui.screen.chat
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
@@ -27,7 +35,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -47,8 +54,13 @@ import com.material3tim.R
 import com.material3tim.data.repository.SettingsRepositoryImpl
 import com.material3tim.ui.LocalUiMode
 import com.material3tim.ui.UiMode
+import androidx.compose.ui.unit.IntOffset
+import androidx.navigationevent.NavigationEventInfo
+import androidx.navigationevent.compose.NavigationBackHandler
+import androidx.navigationevent.compose.rememberNavigationEventState
 import com.material3tim.ui.screen.contacts.ContactDetailScreen
 import kotlinx.coroutines.launch
+import top.yukonga.miuix.kmp.anim.folmeSpring
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
@@ -77,6 +89,13 @@ fun SplitChatPaneContainer(
         val defaultWidth = (paneMaxWidth * 0.34f).coerceIn(280.dp, 480.dp)
         val maxWidthDp = paneMaxWidth * 0.6f
 
+        // 系统/预测性返回：pane 栈深度 >1 时先逐层弹出右栏（顶栏返回走 LocalDetailPaneOnBack 同一栈）。
+        val paneBackState = rememberNavigationEventState(NavigationEventInfo.None)
+        NavigationBackHandler(
+            state = paneBackState,
+            isBackEnabled = ChatPaneState.backStack.size > 1,
+            onBackCompleted = { ChatPaneState.back() },
+        )
         CompositionLocalProvider(
             // pane 内返回 = 弹出小返回栈；ChatDetail/ContactDetail/ChatInfo 据此跳过 pop 返回栈。
             LocalDetailPaneOnBack provides { ChatPaneState.back() },
@@ -118,26 +137,55 @@ fun SplitChatPaneContainer(
     }
 }
 
-/** pane 内容：按小返回栈顶分发（聊天/用户资料/群聊信息），空栈显示空态。 */
+/** pane 内容帧：栈顶页面 + 深度（判定进出方向）。 */
+private data class PaneFrame(val entry: PaneEntry?, val depth: Int)
+
+/**
+ * pane 内容：按小返回栈顶分发（聊天/用户资料/群聊信息），空栈显示空态；
+ * 栈进出带方向性滑动+淡入动画（压栈从右进、弹出向右出、同级切换淡入淡出），
+ * 动效曲线随 UI 模式：Miuix folmeSpring / M3E motionScheme。
+ */
 @Composable
 private fun DetailPaneContent() {
-    val top = ChatPaneState.backStack.lastOrNull()
-    Box(modifier = Modifier.fillMaxSize()) {
-        key(top) {
-            when (top) {
+    val stack = ChatPaneState.backStack
+    val frame = PaneFrame(stack.lastOrNull(), stack.size)
+    val motionScheme = MaterialTheme.motionScheme
+    val slideSpec: FiniteAnimationSpec<IntOffset> = when (LocalUiMode.current) {
+        UiMode.Miuix -> folmeSpring(damping = 1f, response = 0.35f)
+        UiMode.Material -> motionScheme.fastSpatialSpec()
+    }
+    AnimatedContent(
+        targetState = frame,
+        label = "pane-entry",
+        transitionSpec = {
+            when {
+                targetState.depth > initialState.depth ->
+                    (slideInHorizontally(slideSpec) { it / 3 } + fadeIn(tween(180))) togetherWith
+                        (slideOutHorizontally(slideSpec) { -it / 3 } + fadeOut(tween(140)))
+
+                targetState.depth < initialState.depth ->
+                    (slideInHorizontally(slideSpec) { -it / 3 } + fadeIn(tween(180))) togetherWith
+                        (slideOutHorizontally(slideSpec) { it / 3 } + fadeOut(tween(140)))
+
+                else -> fadeIn(tween(180)) togetherWith fadeOut(tween(140))
+            }
+        },
+    ) { current ->
+        Box(modifier = Modifier.fillMaxSize()) {
+            when (val entry = current.entry) {
                 null -> ChatPaneEmptyState()
                 is PaneEntry.Chat -> ChatDetailScreen(
-                    chatId = top.chatId,
-                    jumpToSeq = top.jumpToSeq,
-                    jumpToMsgId = top.jumpToMsgId,
+                    chatId = entry.chatId,
+                    jumpToSeq = entry.jumpToSeq,
+                    jumpToMsgId = entry.jumpToMsgId,
                 )
                 is PaneEntry.Contact -> ContactDetailScreen(
-                    contactId = top.contactId,
-                    chatId = top.chatId,
-                    uid = top.uid,
-                    uin = top.uin,
+                    contactId = entry.contactId,
+                    chatId = entry.chatId,
+                    uid = entry.uid,
+                    uin = entry.uin,
                 )
-                is PaneEntry.GroupInfo -> ChatInfoScreen(top.chatId)
+                is PaneEntry.GroupInfo -> ChatInfoScreen(entry.chatId)
             }
         }
     }
