@@ -70,13 +70,13 @@ private fun ScrollableFloatingToolbar(
     shape: Shape = CircleShape,
     edgePadding: Dp = 8.dp,
     maxWidth: Dp = 348.dp,
-    minTabWidth: Dp = 96.dp,
     shadowElevation: Dp = 3.dp,
 ) {
     val scrollState = rememberScrollState()
     Surface(
         // 与 Launcher3 WidgetPickerColors.toolbarBackground 一致。
-        // 未选中项不保留图标宽度后，切换选中项时工具条总宽会变化：用 animateContentSize 平滑过渡。
+        // 图标宽度相等：切换选中项 = 一个 tab 加图标宽、另一个减同宽，总宽不变；
+        // animateContentSize 仅兜底选中态字体强调的细微宽度差。
         color = MaterialTheme.colorScheme.surfaceBright,
         shadowElevation = shadowElevation,
         shape = shape,
@@ -89,7 +89,6 @@ private fun ScrollableFloatingToolbar(
             scrollState = scrollState,
             maxWidth = maxWidth,
             edgePadding = edgePadding,
-            minTabWidth = minTabWidth,
             selectedTabIndex = selectedTabIndex,
         )
     }
@@ -101,7 +100,6 @@ private fun ScrollableTabsLayout(
     scrollState: ScrollState,
     maxWidth: Dp,
     edgePadding: Dp,
-    minTabWidth: Dp,
     selectedTabIndex: Int,
 ) {
     val coroutineScope = rememberCoroutineScope()
@@ -120,15 +118,13 @@ private fun ScrollableTabsLayout(
             .clipToBounds(),
     ) { (tabMeasurables), constraints ->
         val edgePaddingPx = edgePadding.roundToPx()
-        val minTabWidthPx = minTabWidth.roundToPx()
         val layoutHeightPx = tabMeasurables.maxIntrinsicHeight()
-        // 只有选中项保留 minTabWidth（图标 + 文字的宽度）；未选中项只有文字，
-        // 不再为其保留图标的占位宽度（min 0，宽度贴合文字内容）。
+        // 所有 tab 宽度都贴合内容（选中 = 图标+文字，未选中 = 文字）；
+        // 图标宽度相等，切换选中项时一个加、一个减，工具条总宽保持不变。
         val tabPlaceables = tabMeasurables.fastMapIndexed { index, measurable ->
-            val minWidth = if (index == selectedTabIndex) minTabWidthPx else 0
             measurable.measure(
                 constraints.copy(
-                    minWidth = minWidth,
+                    minWidth = 0,
                     minHeight = layoutHeightPx,
                     maxHeight = layoutHeightPx,
                 ),
@@ -137,9 +133,8 @@ private fun ScrollableTabsLayout(
         val (accumulatedWidthPx, tabPositions) =
             tabPlaceables.fold(Pair(edgePaddingPx, mutableListOf<TabPosition>())) { acc, placeable ->
                 val (accumulated, positions) = acc
-                val tabWidthPx = maxOf(if (positions.size == selectedTabIndex) minTabWidthPx else 0, placeable.width)
-                positions.add(TabPosition(leftPx = accumulated, widthPx = tabWidthPx))
-                Pair(accumulated + tabWidthPx, positions)
+                positions.add(TabPosition(leftPx = accumulated, widthPx = placeable.width))
+                Pair(accumulated + placeable.width, positions)
             }
         val totalLayoutWidthPx = accumulatedWidthPx + edgePaddingPx
         layout(totalLayoutWidthPx, layoutHeightPx) {
