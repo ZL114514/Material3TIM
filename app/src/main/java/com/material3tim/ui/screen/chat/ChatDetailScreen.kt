@@ -143,7 +143,7 @@ fun ChatDetailScreen(
     }
 
     val resolvedChat = chat
-    val paneOnBack = LocalChatDetailPaneOnBack.current
+    val paneOnBack = LocalDetailPaneOnBack.current
     if (resolvedChat == null) {
         ChatDetailPlaceholder(
             loading = loading,
@@ -353,7 +353,7 @@ private fun ChatDetailContent(
     val focusManager = LocalFocusManager.current
     val view = LocalView.current
     // 双栏模式下本页不是独立路由：返回 = 清空选中（pane 回到空态），不 pop 返回栈。
-    val paneOnBack = LocalChatDetailPaneOnBack.current
+    val paneOnBack = LocalDetailPaneOnBack.current
     // IME 补丁统一收敛到 ChatImeController（行为基线 v0.5.188），页面只做 attach/clearFocus/通知。
     val imeController = remember { ChatImeController(context) }
     androidx.compose.runtime.SideEffect { imeController.attach(view) }
@@ -1331,7 +1331,8 @@ private fun ChatDetailContent(
     // 左滑引用：当前正在回复的消息（null 表示普通发送）
     var replyTarget by remember { mutableStateOf<ChatMessage?>(null) }
 
-    val onOpenInfo: () -> Unit = { navigator.push(Route.ChatInfo(chat.id)) }
+    // 宽屏双栏：群信息压入右侧栏（返回回聊天）；窄屏压栈整页。
+    val onOpenInfo: () -> Unit = { openPaneGroupInfo(navigator, chat.id) }
     // 群公告类型 ARK 卡片：进入当前会话的群公告页（不按外部链接打开）。
     val onArkGroupNoticeClick: (ChatMessage) -> Unit = { message ->
         navigator.push(Route.ChatNotice(message.chatId.ifBlank { chat.id }))
@@ -1341,21 +1342,14 @@ private fun ChatDetailContent(
     // 资料页必须按「当前会话的设备类型」显示，否则会出现点我的电脑却显示我的手机。
     val onAvatarClick: (ChatMessage) -> Unit = { message ->
         if (chat.dataLineKind != 0) {
-            navigator.push(
-                Route.ContactDetail(
-                    contactId = "",
-                    chatId = chat.id,
-                    uid = DataLine.uid(chat.dataLineKind),
-                ),
-            )
+            openPaneProfile(navigator, contactId = "", chatId = chat.id, uid = DataLine.uid(chat.dataLineKind))
         } else if (message.type != ChatMessageType.SYSTEM && message.senderUid.isNotBlank()) {
-            navigator.push(
-                Route.ContactDetail(
-                    contactId = "",
-                    chatId = chat.id,
-                    uid = message.senderUid,
-                    uin = message.senderUin,
-                ),
+            openPaneProfile(
+                navigator,
+                contactId = "",
+                chatId = chat.id,
+                uid = message.senderUid,
+                uin = message.senderUin,
             )
         }
     }
@@ -2082,7 +2076,11 @@ private fun ChatDetailContent(
         androidx.compose.runtime.DisposableEffect(chat.id) {
             onDispose {
                 val top = navForScroll.current()
-                val toChild = top is Route.ChatRecord ||
+                // 双栏：pane 里被资料/群信息覆盖时视为「去子页面」，返回时保留滚动位置。
+                val paneStillShowsChat = paneOnBack != null &&
+                    ChatPaneState.backStack.any { it is PaneEntry.Chat && it.chatId == chat.id }
+                val toChild = paneStillShowsChat ||
+                    top is Route.ChatRecord ||
                     top is Route.ChatImage ||
                     top is Route.ChatVideo ||
                     top is Route.Forward ||
@@ -2260,12 +2258,6 @@ internal class ChatListScrollState {
 }
 
 internal val LocalChatListScrollState = compositionLocalOf<ChatListScrollState?> { null }
-
-/**
- * 宽屏双栏模式：非空表示本 ChatDetail 渲染在消息页右侧栏（而非独立路由页），
- * 顶栏返回 = 清空选中（由 ChatPager 提供），返回栈语义保持 [Route.Main] 不变。
- */
-val LocalChatDetailPaneOnBack = compositionLocalOf<(() -> Unit)?> { null }
 
 /** 当前聊天是否是 DataLine 设备会话（0=普通；1/2/3/4 见 DataLine）。聊天消息头像据此渲染设备图标。 */
 internal val LocalChatDataLineKind = androidx.compose.runtime.staticCompositionLocalOf { 0 }

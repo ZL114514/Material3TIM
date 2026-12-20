@@ -24,6 +24,7 @@ import com.material3tim.ui.UiMode
 import com.material3tim.ui.navigation3.LocalNavigator
 import com.material3tim.ui.navigation3.Route
 import com.material3tim.ui.screen.chat.openChatDetail
+import com.material3tim.ui.screen.chat.openPaneProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -105,7 +106,7 @@ fun GlobalSearchScreen() {
     }
     val onOpenContact: (ContactItem) -> Unit = { contact ->
         keyboardController?.hide()
-        navigator.push(Route.ContactDetail(contactId = contact.id))
+        openPaneProfile(navigator, contactId = contact.id)
     }
     val onOpenGroup: (ChatItem) -> Unit = { group ->
         keyboardController?.hide()

@@ -57,6 +57,7 @@ import com.material3tim.ui.component.material.TonalCard
 import com.material3tim.ui.component.statustag.StatusTag
 import com.material3tim.ui.navigation3.LocalNavigator
 import com.material3tim.ui.navigation3.Route
+import com.material3tim.ui.screen.chat.openPaneProfile
 
 private data class ContactQuickEntry(
     val titleRes: Int,
@@ -151,7 +152,7 @@ fun ContactsPagerMaterial(
                                 SegmentedItem(index = index, count = searchResults.size) {
                                     ContactListRowMaterial(contact = contact) {
                                         closeSearch()
-                                        navigator.push(Route.ContactDetail(contact.id))
+                                        openPaneProfile(navigator, contactId = contact.id)
                                     }
                                 }
                             }
@@ -189,7 +190,7 @@ fun ContactsPagerMaterial(
                     SegmentedItem(index = index, count = contacts.size) {
                         ContactListRowMaterial(
                             contact = contact,
-                            onClick = { navigator.push(Route.ContactDetail(contact.id)) },
+                            onClick = { openPaneProfile(navigator, contactId = contact.id) },
                         )
                     }
                 }

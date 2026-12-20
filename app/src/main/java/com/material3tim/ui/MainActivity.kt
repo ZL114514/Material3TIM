@@ -106,6 +106,8 @@ import com.material3tim.ui.component.bottombar.NavigationBadgeState
 import com.material3tim.ui.component.bottombar.SideRail
 import com.material3tim.ui.component.bottombar.rememberMainPagerState
 import com.material3tim.ui.component.bottombar.useNavigationRail
+import com.material3tim.ui.screen.chat.SplitChatPaneContainer
+import com.material3tim.ui.util.shouldShowSplitPane
 import com.material3tim.ui.navigation3.LocalNavigator
 import com.material3tim.ui.navigation3.Navigator
 import com.material3tim.ui.navigation3.Route
@@ -492,7 +494,12 @@ fun MainScreen(
                                 .weight(1f)
                                 .consumeWindowInsets(startInsets)
                         ) {
-                            pagerContent(navBarBottomPadding)
+                            // 宽屏：三个主页面在左栏，右侧为资料栏（聊天/资料/群信息）。
+                            if (shouldShowSplitPane()) {
+                                SplitChatPaneContainer { pagerContent(navBarBottomPadding) }
+                            } else {
+                                pagerContent(navBarBottomPadding)
+                            }
                         }
                     }
                 }
@@ -505,7 +512,11 @@ fun MainScreen(
                                 .weight(1f)
                                 .consumeWindowInsets(startInsets)
                         ) {
-                            pagerContent(navBarBottomPadding)
+                            if (shouldShowSplitPane()) {
+                                SplitChatPaneContainer { pagerContent(navBarBottomPadding) }
+                            } else {
+                                pagerContent(navBarBottomPadding)
+                            }
                         }
                     }
                 }
@@ -550,16 +561,30 @@ fun MainScreen(
                 }
             }
 
+            // 双栏未激活时清空已发布的列表栏宽度（悬浮底栏回退全宽）。
+            if (!shouldShowSplitPane()) {
+                androidx.compose.runtime.SideEffect {
+                    com.material3tim.ui.screen.chat.ChatPaneState.updateListPaneWidth(null)
+                }
+            }
             when (uiMode) {
                 UiMode.Material -> androidx.compose.material3.Scaffold(
                     bottomBar = bottomBar,
                     containerColor = MaterialTheme.colorScheme.surfaceContainer
                 ) { innerPadding ->
-                    pagerContent(innerPadding.calculateBottomPadding())
+                    if (shouldShowSplitPane()) {
+                        SplitChatPaneContainer { pagerContent(innerPadding.calculateBottomPadding()) }
+                    } else {
+                        pagerContent(innerPadding.calculateBottomPadding())
+                    }
                 }
 
                 UiMode.Miuix -> Scaffold(bottomBar = bottomBar) { innerPadding ->
-                    pagerContent(innerPadding.calculateBottomPadding())
+                    if (shouldShowSplitPane()) {
+                        SplitChatPaneContainer { pagerContent(innerPadding.calculateBottomPadding()) }
+                    } else {
+                        pagerContent(innerPadding.calculateBottomPadding())
+                    }
                 }
             }
         }

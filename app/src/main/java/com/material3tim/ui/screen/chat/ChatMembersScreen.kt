@@ -128,13 +128,12 @@ fun ChatMembersScreen(chatId: String) {
                 Toast.LENGTH_SHORT,
             ).show()
         } else {
-            navigator.push(
-                Route.ContactDetail(
-                    contactId = "",
-                    chatId = chatId,
-                    uid = member.uid,
-                    uin = member.uin,
-                ),
+            openPaneProfile(
+                navigator,
+                contactId = "",
+                chatId = chatId,
+                uid = member.uid,
+                uin = member.uin,
             )
         }
     }

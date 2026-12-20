@@ -150,7 +150,9 @@ fun ChatInfoScreen(chatId: String) {
             }
         }
     }
-    val onBack: () -> Unit = { navigator.pop() }
+    // 双栏 pane 内渲染时返回 = 弹出 pane 栈；整页模式保持 pop。
+    val paneOnBack = LocalDetailPaneOnBack.current
+    val onBack: () -> Unit = { if (paneOnBack != null) paneOnBack() else navigator.pop() }
 
     val current = data
     if (current == null) {

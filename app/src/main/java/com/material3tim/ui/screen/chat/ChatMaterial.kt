@@ -220,7 +220,7 @@ fun ChatPagerMaterial(
     }
     val onOpenSearchContact: (ContactItem) -> Unit = { contact ->
         homeKeyboardController?.hide()
-        navigator.push(Route.ContactDetail(contactId = contact.id))
+        openPaneProfile(navigator, contactId = contact.id)
     }
 
     ExpressiveScaffold(

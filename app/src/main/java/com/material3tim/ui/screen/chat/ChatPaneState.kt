@@ -9,12 +9,26 @@ import androidx.compose.ui.unit.Dp
 import com.material3tim.ui.navigation3.Navigator
 import com.material3tim.ui.navigation3.Route
 
-/** 双栏选中会话（jump 参数用于聊天内/全局搜索跳转到历史消息）。 */
-data class ChatPaneSelection(
-    val chatId: String,
-    val jumpToSeq: Long = 0L,
-    val jumpToMsgId: Long = 0L,
-)
+/**
+ * 双栏右侧支持承载的页面类型（pane 内小返回栈的条目）。
+ * 聊天详情重置栈；资料/群信息从聊天页打开时压栈（pane 返回键回到聊天）。
+ */
+sealed interface PaneEntry {
+    data class Chat(
+        val chatId: String,
+        val jumpToSeq: Long = 0L,
+        val jumpToMsgId: Long = 0L,
+    ) : PaneEntry
+
+    data class Contact(
+        val contactId: String,
+        val chatId: String,
+        val uid: String,
+        val uin: String,
+    ) : PaneEntry
+
+    data class GroupInfo(val chatId: String) : PaneEntry
+}
 
 /**
  * 窗口尺寸快照：由 MainScreen 根布局 onGloballyPositioned 写入（每次布局后都是实测值；
@@ -44,26 +58,49 @@ fun isSplitPaneActive(): Boolean =
     isSplitPaneWidth(AppWindowMetrics.widthDp, AppWindowMetrics.heightDp)
 
 /**
- * 宽屏双栏共享状态：详情栏渲染在消息页（Route.Main）内部，而列表/全局搜索/资料页/
+ * 宽屏双栏共享状态：右侧栏渲染在消息页（Route.Main）层级，而列表/全局搜索/资料页/
  * 群助手等入口分布在 NavDisplay 的兄弟页面上，CompositionLocal 无法跨树传递，走全局状态。
  */
 object ChatPaneState {
-    var selection by mutableStateOf<ChatPaneSelection?>(null)
+    /** pane 内小返回栈：底 = 首次进入，顶 = 当前展示；空 = 右栏空态。 */
+    var backStack by mutableStateOf<List<PaneEntry>>(emptyList())
         private set
 
-    /** 双栏激活时由 ChatPager 发布的列表栏宽度；悬浮底栏据此固定在列表栏内。 */
+    /** 列表高亮用：最近一次在 pane 打开的会话（栈顶是资料/群信息时仍高亮该会话）。 */
+    var lastChatId by mutableStateOf<String?>(null)
+        private set
+
+    /** 双栏激活时发布的列表栏宽度；悬浮底栏据此固定在列表栏内。 */
     var listPaneWidth by mutableStateOf<Dp?>(null)
         private set
 
     /** 用户拖动把手设置的列表栏宽度（null = 默认 34%/480dp 上限）。 */
     var listWidthOverride by mutableStateOf<Dp?>(null)
 
-    fun open(chatId: String, jumpToSeq: Long = 0L, jumpToMsgId: Long = 0L) {
-        selection = ChatPaneSelection(chatId, jumpToSeq, jumpToMsgId)
+    /** 会话选择是顶层动作：重置 pane 栈。 */
+    fun openChat(chatId: String, jumpToSeq: Long = 0L, jumpToMsgId: Long = 0L) {
+        backStack = listOf(PaneEntry.Chat(chatId, jumpToSeq, jumpToMsgId))
+        lastChatId = chatId
+    }
+
+    /** 资料/群信息：pane 顶是聊天则压栈（返回回聊天），否则重置栈（从联系人列表等入口打开）。 */
+    fun openOrReset(entry: PaneEntry) {
+        backStack = if (backStack.lastOrNull() is PaneEntry.Chat) {
+            backStack + entry
+        } else {
+            listOf(entry)
+        }
+    }
+
+    fun back() {
+        if (backStack.isNotEmpty()) {
+            backStack = backStack.dropLast(1)
+        }
     }
 
     fun clear() {
-        selection = null
+        backStack = emptyList()
+        lastChatId = null
     }
 
     fun updateListPaneWidth(width: Dp?) {
@@ -71,8 +108,12 @@ object ChatPaneState {
     }
 }
 
+private fun popToMain(navigator: Navigator) {
+    navigator.popUntil { it is Route.Main }
+}
+
 /**
- * 打开会话的统一入口：宽屏双栏 → 回到消息页并写入右侧详情栏；
+ * 打开会话的统一入口：宽屏双栏 → 回到消息页并写入右侧栏（重置 pane 栈）；
  * 窄屏 → 压栈整页聊天（原行为）。
  */
 fun openChatDetail(
@@ -84,11 +125,40 @@ fun openChatDetail(
     replace: Boolean = false,
 ) {
     if (isSplitPaneActive()) {
-        navigator.popUntil { it is Route.Main }
-        ChatPaneState.open(chatId, jumpToSeq, jumpToMsgId)
+        popToMain(navigator)
+        ChatPaneState.openChat(chatId, jumpToSeq, jumpToMsgId)
     } else if (replace) {
         navigator.replace(Route.ChatDetail(chatId))
     } else {
         navigator.push(Route.ChatDetail(chatId, jumpToSeq, jumpToMsgId))
+    }
+}
+
+/**
+ * 打开用户资料页：宽屏双栏 → 右侧栏（从聊天页进入时压栈，返回回聊天；其它入口重置）；
+ * 窄屏 → 压栈整页。
+ */
+fun openPaneProfile(
+    navigator: Navigator,
+    contactId: String,
+    chatId: String = "",
+    uid: String = "",
+    uin: String = "",
+) {
+    if (isSplitPaneActive()) {
+        popToMain(navigator)
+        ChatPaneState.openOrReset(PaneEntry.Contact(contactId, chatId, uid, uin))
+    } else {
+        navigator.push(Route.ContactDetail(contactId, chatId, uid, uin))
+    }
+}
+
+/** 打开群聊信息页（同 [openPaneProfile] 的双栏语义）。 */
+fun openPaneGroupInfo(navigator: Navigator, chatId: String) {
+    if (isSplitPaneActive()) {
+        popToMain(navigator)
+        ChatPaneState.openOrReset(PaneEntry.GroupInfo(chatId))
+    } else {
+        navigator.push(Route.ChatInfo(chatId))
     }
 }

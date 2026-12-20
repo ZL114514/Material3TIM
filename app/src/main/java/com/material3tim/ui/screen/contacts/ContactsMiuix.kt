@@ -67,6 +67,7 @@ import com.material3tim.ui.component.miuix.SearchPager
 import com.material3tim.ui.component.statustag.StatusTag
 import com.material3tim.ui.navigation3.LocalNavigator
 import com.material3tim.ui.navigation3.Route
+import com.material3tim.ui.screen.chat.openPaneProfile
 import com.material3tim.ui.theme.LocalEnableBlur
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Icon
@@ -220,7 +221,7 @@ fun ContactsPagerMiuix(
                                         current = SearchStatus.Status.COLLAPSING,
                                     )
                                 )
-                                navigator.push(Route.ContactDetail(contact.id))
+                                openPaneProfile(navigator, contactId = contact.id)
                             },
                         )
                     }
@@ -319,7 +320,7 @@ fun ContactsPagerMiuix(
                                 CardItem(contact.id) {
                                     ContactRowItemMiuix(
                                         contact = contact,
-                                        onClick = { navigator.push(Route.ContactDetail(contact.id)) },
+                                        onClick = { openPaneProfile(navigator, contactId = contact.id) },
                                     )
                                 }
                             },
