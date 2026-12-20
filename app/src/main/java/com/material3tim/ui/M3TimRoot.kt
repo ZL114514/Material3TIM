@@ -188,16 +188,6 @@ fun M3TimRoot(
         val density = remember(systemDensity, uiState.pageScale) {
             Density(systemDensity.density * uiState.pageScale, systemDensity.fontScale)
         }
-        // 窗口度量快照：供非组合上下文（点击回调/通知深链）判断宽屏双栏。
-        val windowInfo = androidx.compose.ui.platform.LocalWindowInfo.current
-        val windowDensity = androidx.compose.ui.platform.LocalResources.current.displayMetrics.density
-        androidx.compose.runtime.SideEffect {
-            com.material3tim.ui.screen.chat.AppWindowMetrics.update(
-                widthPx = windowInfo.containerSize.width,
-                heightPx = windowInfo.containerSize.height,
-                density = windowDensity,
-            )
-        }
 
         CompositionLocalProvider(
             LocalUriHandler provides object : UriHandler {

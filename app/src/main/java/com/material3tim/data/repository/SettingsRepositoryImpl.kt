@@ -139,6 +139,10 @@ class SettingsRepositoryImpl : SettingsRepository {
         get() = prefs.getBoolean("nav_rail_expanded", false)
         set(value) = prefs.edit { putBoolean("nav_rail_expanded", value) }
 
+    override var splitPaneListWidthDp: Float
+        get() = prefs.getFloat("split_pane_list_width", 0f)
+        set(value) = prefs.edit { putFloat("split_pane_list_width", value.coerceIn(0f, 720f)) }
+
     override var pageScale: Float
         get() = prefs.getFloat("page_scale", 1.0f)
         set(value) = prefs.edit { putFloat("page_scale", value) }

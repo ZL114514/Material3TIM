@@ -1,6 +1,7 @@
 package com.material3tim.ui.screen.chat
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Chat
 import androidx.compose.material3.Icon
@@ -22,11 +24,17 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -35,6 +43,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import android.widget.Toast
 import androidx.compose.ui.platform.LocalContext
 import com.material3tim.R
+import com.material3tim.data.repository.SettingsRepositoryImpl
 import com.material3tim.ui.LocalUiMode
 import com.material3tim.ui.UiMode
 import com.material3tim.ui.component.SearchStatus
@@ -121,54 +130,127 @@ fun ChatPager(
         return
     }
 
+    // 恢复用户上次拖动的列表栏宽度（仅恢复一次；后续以把手拖动为准）。
+    val settingsRepo = remember { SettingsRepositoryImpl() }
+    LaunchedEffect(Unit) {
+        val saved = settingsRepo.splitPaneListWidthDp
+        if (saved > 0f && ChatPaneState.listWidthOverride == null) {
+            ChatPaneState.listWidthOverride = saved.dp
+        }
+    }
+
     CompositionLocalProvider(
         // 双栏详情的返回 = 清空选中；ChatDetailScreen 内部据此跳过 pop 返回栈。
         LocalChatDetailPaneOnBack provides { ChatPaneState.clear() },
     ) {
-        Row(modifier = Modifier.fillMaxSize()) {
-            BoxWithConstraints(modifier = Modifier.fillMaxHeight()) {
-                // 列表栏宽度：约 1/3，上限 480dp（超宽屏不为列表浪费空间）。
-                val listWidth = (maxWidth * 0.34f).coerceIn(280.dp, 480.dp)
-                // 发布列表栏宽度：悬浮底栏在双栏时固定到列表栏内（组合后写入，避免组合期状态写）。
-                SideEffect { ChatPaneState.updateListPaneWidth(listWidth) }
-                Box(modifier = Modifier.width(listWidth)) {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            // 列表栏宽度：默认约 1/3（上限 480dp），用户拖动把手后以拖动值优先；
+            // 上限取 60% 宽，避免详情栏被挤没。先取值再进 Row 作用域，避免隐式接收者歧义。
+            val paneMaxWidth = maxWidth
+            val listWidth = ChatPaneState.listWidthOverride
+                ?.coerceIn(280.dp, paneMaxWidth * 0.6f)
+                ?: (paneMaxWidth * 0.34f).coerceIn(280.dp, 480.dp)
+            // 发布列表栏宽度：悬浮底栏在双栏时固定到列表栏内（组合后写入，避免组合期状态写）。
+            SideEffect { ChatPaneState.updateListPaneWidth(listWidth) }
+            Row(modifier = Modifier.fillMaxSize()) {
+                Box(modifier = Modifier.width(listWidth).fillMaxHeight()) {
                     listContent()
                 }
-            }
-            ChatPaneDivider()
-            Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                val selected = paneSelection
-                // 只在消息页可见时渲染详情：切到联系人/我的时销毁 pane（清 currentChatId/停语音），
-                // 通知抑制语义与整页聊天一致。
-                if (selected != null && isCurrentPage) {
-                    key(selected) {
-                        ChatDetailScreen(
-                            chatId = selected.chatId,
-                            jumpToSeq = selected.jumpToSeq,
-                            jumpToMsgId = selected.jumpToMsgId,
-                        )
+                ChatPaneDragDivider(
+                    maxWidth = paneMaxWidth,
+                    onDragFinished = { width ->
+                        // 拖动结束才落盘，避免逐帧写 SharedPreferences。
+                        settingsRepo.splitPaneListWidthDp = width.value
+                    },
+                )
+                Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                    val selected = paneSelection
+                    // 只在消息页可见时渲染详情：切到联系人/我的时销毁 pane（清 currentChatId/停语音），
+                    // 通知抑制语义与整页聊天一致。
+                    if (selected != null && isCurrentPage) {
+                        key(selected) {
+                            ChatDetailScreen(
+                                chatId = selected.chatId,
+                                jumpToSeq = selected.jumpToSeq,
+                                jumpToMsgId = selected.jumpToMsgId,
+                            )
+                        }
+                    } else {
+                        ChatPaneEmptyState()
                     }
-                } else {
-                    ChatPaneEmptyState()
                 }
             }
         }
     }
 }
 
-/** 双栏之间的 1dp 竖分隔线（颜色随 UI 模式取主题分隔色）。 */
+/**
+ * 双栏之间的可拖拽分隔线：中央竖把手 + 20dp 拖动热区，左右拖动调整列表栏宽度。
+ * 拖动中分割线加粗为主题色，松手后宽度持久化。
+ */
 @Composable
-private fun ChatPaneDivider() {
-    val color = when (LocalUiMode.current) {
-        UiMode.Material -> MaterialTheme.colorScheme.outlineVariant
-        UiMode.Miuix -> MiuixTheme.colorScheme.dividerLine
+private fun ChatPaneDragDivider(
+    maxWidth: Dp,
+    onDragFinished: (Dp) -> Unit,
+) {
+    val density = LocalDensity.current
+    var dragging by remember { mutableStateOf(false) }
+    val dividerColor = when (LocalUiMode.current) {
+        UiMode.Material ->
+            if (dragging) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+        UiMode.Miuix ->
+            if (dragging) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.dividerLine
     }
+    val handleColor = when (LocalUiMode.current) {
+        UiMode.Material -> MaterialTheme.colorScheme.onSurfaceVariant
+        UiMode.Miuix -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+    }
+    val minPx = with(density) { 280.dp.toPx() }
+    val maxPx = with(density) { (maxWidth * 0.6f).toPx() }
+    val haptic = LocalHapticFeedback.current
     Box(
         modifier = Modifier
-            .width(1.dp)
+            .width(20.dp)
             .fillMaxHeight()
-            .background(color),
-    )
+            .pointerInput(maxWidth) {
+                detectHorizontalDragGestures(
+                    onDragStart = {
+                        dragging = true
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    },
+                    onDragEnd = {
+                        dragging = false
+                        ChatPaneState.listWidthOverride?.let(onDragFinished)
+                    },
+                    onDragCancel = { dragging = false },
+                ) { change, dragAmount ->
+                    change.consume()
+                    val current = ChatPaneState.listWidthOverride
+                        ?: ChatPaneState.listPaneWidth
+                        ?: 340.dp
+                    val newPx = (with(density) { current.toPx() } + dragAmount)
+                        .coerceIn(minPx, maxPx)
+                    ChatPaneState.listWidthOverride = with(density) { newPx.toDp() }
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        // 全高分隔线：拖动中加粗并高亮。
+        Box(
+            modifier = Modifier
+                .width(if (dragging) 3.dp else 1.dp)
+                .fillMaxHeight()
+                .background(dividerColor),
+        )
+        // 中央把手胶囊。
+        Box(
+            modifier = Modifier
+                .width(4.dp)
+                .height(36.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(handleColor),
+        )
+    }
 }
 
 /** 双栏未选中会话时的右侧空态。 */

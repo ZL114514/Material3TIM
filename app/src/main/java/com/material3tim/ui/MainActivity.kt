@@ -416,10 +416,20 @@ fun MainScreen(
     CompositionLocalProvider(
         LocalMainPagerState provides mainPagerState
     ) {
+        // 实测窗口度量：供双栏判定（shouldShowSplitPane/isSplitPaneActive）与悬浮底栏宽度。
+        // LocalWindowInfo.containerSize 在宿主里不随折叠/展开可靠更新，以根布局实测为准。
+        val windowDensity = androidx.compose.ui.platform.LocalResources.current.displayMetrics.density
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .onGloballyPositioned { rootSize = it.size },
+                .onGloballyPositioned { coordinates ->
+                    rootSize = coordinates.size
+                    com.material3tim.ui.screen.chat.AppWindowMetrics.update(
+                        widthPx = coordinates.size.width,
+                        heightPx = coordinates.size.height,
+                        density = windowDensity,
+                    )
+                },
         ) {
         val contentReady = rememberContentReady()
         // 新 API：pagerGestureOverride 需要与 HorizontalPager 共用同一个 flingBehavior。

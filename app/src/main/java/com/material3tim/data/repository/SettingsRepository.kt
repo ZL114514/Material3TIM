@@ -48,5 +48,7 @@ interface SettingsRepository {
     /** 导航转场风格：0=Miuix 默认（整页滑动+视差），1=AOSP 跨应用/预测性返回风格。 */
     var navTransitionStyle: Int
     var navigationRailExpanded: Boolean
+    /** 双栏列表栏用户拖动宽度（dp；<=0 = 未设置，使用默认比例）。 */
+    var splitPaneListWidthDp: Float
     var pageScale: Float
 }

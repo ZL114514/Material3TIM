@@ -17,8 +17,8 @@ data class ChatPaneSelection(
 )
 
 /**
- * 窗口尺寸快照：由 M3TimRoot 每次组合后写入（LocalWindowInfo 只能在组合期读，
- * 而 openChatDetail 在点击回调等非组合上下文调用）。
+ * 窗口尺寸快照：由 MainScreen 根布局 onGloballyPositioned 写入（每次布局后都是实测值；
+ * LocalWindowInfo.containerSize 在宿主里不随折叠/展开可靠更新，曾导致双栏判定滞后一步）。
  */
 object AppWindowMetrics {
     var widthPx by mutableIntStateOf(0)
@@ -54,6 +54,9 @@ object ChatPaneState {
     /** 双栏激活时由 ChatPager 发布的列表栏宽度；悬浮底栏据此固定在列表栏内。 */
     var listPaneWidth by mutableStateOf<Dp?>(null)
         private set
+
+    /** 用户拖动把手设置的列表栏宽度（null = 默认 34%/480dp 上限）。 */
+    var listWidthOverride by mutableStateOf<Dp?>(null)
 
     fun open(chatId: String, jumpToSeq: Long = 0L, jumpToMsgId: Long = 0L) {
         selection = ChatPaneSelection(chatId, jumpToSeq, jumpToMsgId)
