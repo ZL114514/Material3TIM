@@ -202,6 +202,7 @@ import com.material3tim.ui.component.SystemFaceAnimation
 import com.material3tim.ui.component.DataLineAvatar
 import com.material3tim.ui.component.ime.ChatImeController
 import com.material3tim.ui.component.ime.rememberKeyboardHeightDp
+import com.material3tim.ui.component.ime.rememberSmoothedImeHeightPx
 import com.material3tim.ui.component.ime.serverImeHeightPx
 import com.material3tim.ui.component.ime.ImeInsetDragController
 import com.material3tim.ui.component.ime.imeDragGestures
@@ -602,29 +603,8 @@ internal fun ChatDetailMiuix(
             }
     }
     val composerView = LocalView.current
-    val imeInsetPx: () -> Int = {
-        val raw = currentImePx()
-        // 冲顶上界（静态，无动画）：服务端 frame（WM 推送那一刻就带着缩窗后的真实
-        // 键盘顶，动画值要等动画结束才看到）优先；反射拿不到时用差分学到的稳态兜底。
-        val serverPx = serverImeHeightPx(composerView)
-        val bound = if (serverPx > 0) serverPx else imeSettlePx
-        val clamped = if (bound > 0 && raw > bound) bound else raw
-        // 键盘位冻结（静态，无动画）：面板从键盘切来后 raw 未追上前，输入区钉在快照
-        //——insets 迟到/爬升都不会把输入区拽下去；raw 追上即自然接管。
-        if (panelImeSnapshotPx > 0 && clamped < panelImeSnapshotPx) panelImeSnapshotPx else clamped
-    }
-    // 「键盘位」占位高度——唯一的位置真源：键盘 insets（面板期间=快照）/ 面板实测高 / 安全区，取最大。
-    // 列表视口底、输入区底、FAB 都只认它：三态互换天然连续，永远不会把两个占位相加。
-    // 预见性返回进行中：面板槽高已随手势收缩，占位只认它（同 M3E：冻结快照
-    // 是给面板↔键盘互换用的，手势是把面板送走）。
-    // 面板预见性返回进度（0=就位，1=完全拖出）：手势逐帧 snap（跟手）；
-    // ChatComposerPanel 用它驱动面板槽高（复用键盘位机制），occupant/麦克风同步跟随。
-    val panelBackProgress = remember { Animatable(0f) }
-    val occupantPx: () -> Int = {
-        val ime = if (panelBackProgress.value > 0f) 0 else imeInsetPx()
-        maxOf(ime, panelHeightPx, navBottomPx)
-    }
-    // 手指驱动的键盘上拉/收起（输入栏拖动 + 列表到底下拉，见 ImeInsetDragController）。
+    // 手指驱动的键盘上拉/收起（输入栏拖动 + 列表到底上拉，见 ImeInsetDragController）。
+    // 必须声明在 imeInsetPx 之前：拖动/落位期间平滑层要 snap 跟随（forceSnap）。
     val imeDragController = rememberImeInsetDragController(
         onPrepareShow = {
             imeController.requestFocusSilently { chatInputFocusRequester.requestFocus() }
@@ -638,6 +618,31 @@ internal fun ChatDetailMiuix(
             imeController.serveAfterInsetVisible()
         },
     )
+    val imeInsetPx: () -> Int = rememberSmoothedImeHeightPx(
+        rawPxProvider = {
+        val raw = currentImePx()
+        // 冲顶上界（静态，无动画）：服务端 frame（WM 推送那一刻就带着缩窗后的真实
+        // 键盘顶，动画值要等动画结束才看到）优先；反射拿不到时用差分学到的稳态兜底。
+        val serverPx = serverImeHeightPx(composerView)
+        val bound = if (serverPx > 0) serverPx else imeSettlePx
+        val clamped = if (bound > 0 && raw > bound) bound else raw
+        // 键盘位冻结（静态，无动画）：面板从键盘切来后 raw 未追上前，输入区钉在快照
+        //——insets 迟到/爬升都不会把输入区拽下去；raw 追上即自然接管。
+        if (panelImeSnapshotPx > 0 && clamped < panelImeSnapshotPx) panelImeSnapshotPx else clamped
+        },
+        forceSnap = { imeDragController.isBusy },
+    )
+    // 「键盘位」占位高度——唯一的位置真源：键盘 insets（面板期间=快照）/ 面板实测高 / 安全区，取最大。
+    // 列表视口底、输入区底、FAB 都只认它：三态互换天然连续，永远不会把两个占位相加。
+    // 预见性返回进行中：面板槽高已随手势收缩，占位只认它（同 M3E：冻结快照
+    // 是给面板↔键盘互换用的，手势是把面板送走）。
+    // 面板预见性返回进度（0=就位，1=完全拖出）：手势逐帧 snap（跟手）；
+    // ChatComposerPanel 用它驱动面板槽高（复用键盘位机制），occupant/麦克风同步跟随。
+    val panelBackProgress = remember { Animatable(0f) }
+    val occupantPx: () -> Int = {
+        val ime = if (panelBackProgress.value > 0f) 0 else imeInsetPx()
+        maxOf(ime, panelHeightPx, navBottomPx)
+    }
     // 打开面板前记录键盘是否展开：关闭面板时若之前是展开状态则恢复键盘，否则保持收起不动 IME。
     var imeWasVisibleBeforePanel by remember { mutableStateOf(false) }
     val onTogglePanel: (ChatPanel) -> Unit = { target ->
@@ -2863,6 +2868,7 @@ private fun ChatInputBarMiuix(
                 // 面板占位时禁用（面板与键盘互斥，手势不得抢位）。
                 .imeDragGestures(
                     imeDrag,
+                    imeVisible = { imeController.isImeVisibleNow() },
                     enabled = { allowImeDrag && composer.panel == ChatPanel.None },
                 )
                 // 玻璃模式：顶栏按钮同款材质/描边的玻璃面板；否则不透明 surfaceContainerHigh。

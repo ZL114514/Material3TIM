@@ -249,6 +249,7 @@ import com.material3tim.ui.component.SystemFaceAnimation
 import com.material3tim.ui.component.DataLineAvatar
 import com.material3tim.ui.component.ime.ChatImeController
 import com.material3tim.ui.component.ime.rememberKeyboardHeightDp
+import com.material3tim.ui.component.ime.rememberSmoothedImeHeightPx
 import com.material3tim.ui.component.ime.serverImeHeightPx
 import com.material3tim.ui.component.ime.ImeInsetDragController
 import com.material3tim.ui.component.ime.imeDragGestures
@@ -602,7 +603,23 @@ internal fun ChatDetailMaterial(
             }
     }
     val composerView = LocalView.current
-    val imeInsetPx: () -> Int = {
+    // 手指驱动的键盘上拉/收起（输入栏拖动 + 列表到底上拉，见 ImeInsetDragController）。
+    // 必须声明在 imeInsetPx 之前：拖动/落位期间平滑层要 snap 跟随（forceSnap）。
+    val imeDragController = rememberImeInsetDragController(
+        onPrepareShow = {
+            imeController.requestFocusSilently { chatInputFocusRequester.requestFocus() }
+        },
+        onFallbackShow = { imeController.requestShow("drag") },
+        onTriggerHide = { imeController.hideIme("drag") },
+        // 拖到全开落位后：IME 视觉已在场，必须补 InputConnection 服务
+        //（否则 show 阶梯 already-visible 早退 → Gboard 退化英文键盘、无光标）。
+        onSettledShown = {
+            chatInputFocusRequester.requestFocus()
+            imeController.serveAfterInsetVisible()
+        },
+    )
+    val imeInsetPx: () -> Int = rememberSmoothedImeHeightPx(
+        rawPxProvider = {
         val raw = currentImePx()
         // 冲顶上界（静态，无动画）：服务端 frame（WM 推送那一刻就带着缩窗后的真实
         // 键盘顶，动画值要等动画结束才看到）优先；反射拿不到时用差分学到的稳态兜底。
@@ -612,7 +629,9 @@ internal fun ChatDetailMaterial(
         // 键盘位冻结（静态，无动画）：面板从键盘切来后 raw 未追上前，输入区钉在快照
         //——insets 迟到/爬升都不会把输入区拽下去；raw 追上即自然接管。
         if (panelImeSnapshotPx > 0 && clamped < panelImeSnapshotPx) panelImeSnapshotPx else clamped
-    }
+        },
+        forceSnap = { imeDragController.isBusy },
+    )
     // 「键盘位」占位高度——唯一的位置真源：键盘 insets（面板期间=快照）/ 面板实测高 / 安全区，取最大。
     // 列表视口底、输入区底、FAB 都只认它：三态互换天然连续，永远不会把两个占位相加。
     // 预见性返回进行中：面板槽高已随手势收缩（ChatComposerPanel 的 layout 驱动），
@@ -654,20 +673,6 @@ internal fun ChatDetailMaterial(
         }
         frac.coerceIn(0f, 1f)
     }
-    // 手指驱动的键盘上拉/收起（输入栏拖动 + 列表到底下拉，见 ImeInsetDragController）。
-    val imeDragController = rememberImeInsetDragController(
-        onPrepareShow = {
-            imeController.requestFocusSilently { chatInputFocusRequester.requestFocus() }
-        },
-        onFallbackShow = { imeController.requestShow("drag") },
-        onTriggerHide = { imeController.hideIme("drag") },
-        // 拖到全开落位后：IME 视觉已在场，必须补 InputConnection 服务
-        //（否则 show 阶梯 already-visible 早退 → Gboard 退化英文键盘、无光标）。
-        onSettledShown = {
-            chatInputFocusRequester.requestFocus()
-            imeController.serveAfterInsetVisible()
-        },
-    )
     // 打开面板前记录键盘是否展开：关闭面板时若之前是展开状态则恢复键盘，否则保持收起不动 IME。
     var imeWasVisibleBeforePanel by remember { mutableStateOf(false) }
     // 展开任一面板时收起键盘，保证面板是“键盘位”的替代品。
@@ -2883,6 +2888,7 @@ private fun ChatInputBarMaterial(
                 .weight(1f)
                 .imeDragGestures(
                     imeDrag,
+                    imeVisible = { imeController.isImeVisibleNow() },
                     enabled = { allowImeDrag && composer.panel == ChatPanel.None },
                 )
                 // 多行每行增量 = 字体盒高（textStyle lineHeight=Unspecified 后 ≈18.75dp），见 textStyle 注释。
