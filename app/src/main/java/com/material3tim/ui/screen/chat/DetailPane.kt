@@ -66,6 +66,7 @@ import androidx.navigationevent.NavigationEventTransitionState
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
 import com.material3tim.ui.screen.contacts.ContactDetailScreen
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.anim.folmeSpring
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -92,11 +93,11 @@ fun SplitChatPaneContainer(
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val paneMaxWidth = maxWidth
-        // 列表栏宽度：默认约 1/3（上限 480dp），拖动值优先；上限 60%，避免详情栏被挤没。
-        // 折叠/展开瞬间容器会先以极小宽度布局（指标滞后一帧），coerceIn 的上界不能小于 280dp，
-        // 否则空区间直接 IllegalArgumentException 崩溃。
-        val defaultWidth = (paneMaxWidth * 0.34f).coerceIn(280.dp, 480.dp)
-        val maxWidthDp = (paneMaxWidth * 0.6f).coerceAtLeast(280.dp)
+        // 列表栏宽度：默认约 1/3（上限 480dp），拖动值优先。
+        // 最小宽度 = 容器的 40%（此前固定 280dp 约合 37%~39%），上限 60% 避免详情栏被挤没。
+        val minWidthDp = paneMaxWidth * 0.40f
+        val defaultWidth = (paneMaxWidth * 0.34f).coerceIn(minWidthDp, maxOf(minWidthDp, 480.dp))
+        val maxWidthDp = (paneMaxWidth * 0.6f).coerceAtLeast(minWidthDp)
 
         CompositionLocalProvider(
             // pane 内返回 = 弹出小返回栈；ChatDetail/ContactDetail/ChatInfo 据此跳过 pop 返回栈。
@@ -109,7 +110,7 @@ fun SplitChatPaneContainer(
                         // 宽度只在 layout 阶段读状态：拖动时不触发左侧页面重组。
                         .layout { measurable, constraints ->
                             val wDp = ChatPaneState.listWidthOverride
-                                ?.coerceIn(280.dp, maxWidthDp)
+                                ?.coerceIn(minWidthDp, maxWidthDp)
                                 ?: defaultWidth
                             // 再兜一层测量约束，避免窗口过渡帧列表栏超出容器。
                             val w = wDp.roundToPx().coerceAtMost(constraints.maxWidth)
@@ -128,8 +129,8 @@ fun SplitChatPaneContainer(
                     left()
                 }
                 PaneDividerHandle(
-                    // 吸附位：首（最窄 280dp）/ 一半 / 尾（最宽 60%）。
-                    snapPoints = listOf(280.dp, paneMaxWidth / 2, maxWidthDp),
+                    // 吸附位：首（最小 40%）/ 一半 / 尾（最宽 60%）。
+                    snapPoints = listOf(minWidthDp, paneMaxWidth / 2, maxWidthDp),
                     onPersist = { width -> settingsRepo.splitPaneListWidthDp = width.value },
                 )
                 Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
@@ -155,13 +156,40 @@ private fun DetailPaneContent() {
     val paneBackState = rememberNavigationEventState(NavigationEventInfo.None)
     // 手势完成时先置抑制标志再弹栈：AnimatedContent 直接瞬时换页，由图层动画收尾。
     var suppressNextTransition by remember { mutableStateOf(false) }
+    // 收尾动画独立 Job：完成/取消回调与 transitionState=Idle 双保险（快速完成时 Idle 可能错过，
+    // 此前只依赖 Idle 观察导致偶尔页面停在半途不回正）。
+    val settleScope = rememberCoroutineScope()
+    var settleJob by remember { mutableStateOf<Job?>(null) }
+    val gestureProgress = remember { mutableFloatStateOf(0f) }
+    var gestureActive by remember { mutableStateOf(false) }
+    fun settleGestureLayer() {
+        settleJob?.cancel()
+        settleJob = settleScope.launch {
+            val start = gestureProgress.floatValue
+            if (start > 0f) {
+                animate(initialValue = start, targetValue = 0f, animationSpec = tween(220)) { v, _ ->
+                    gestureProgress.floatValue = v
+                }
+            }
+        }
+    }
     NavigationBackHandler(
         state = paneBackState,
         // 首次打开右栏页面也进返回栈：返回先逐层弹出，只剩首个页面时再返回 = 清空右栏。
         isBackEnabled = ChatPaneState.backStack.isNotEmpty(),
+        onBackCancelled = {
+            if (gestureActive) {
+                gestureActive = false
+                settleGestureLayer()
+            }
+        },
         onBackCompleted = {
             suppressNextTransition = true
             if (ChatPaneState.backStack.size > 1) ChatPaneState.back() else ChatPaneState.clear()
+            if (gestureActive) {
+                gestureActive = false
+                settleGestureLayer()
+            }
         },
     )
 
@@ -173,26 +201,18 @@ private fun DetailPaneContent() {
         UiMode.Material -> motionScheme.fastSpatialSpec()
     }
 
-    // 预测性返回手势图层进度：0 = 静止。graphicsLayer 内读取 → 仅图层失效，不重组。
-    val gestureProgress = remember { mutableFloatStateOf(0f) }
-    var gestureActive by remember { mutableStateOf(false) }
+    // 手势进度驱动图层（graphicsLayer 内读取 → 仅图层失效，不重组）；Idle 兜底走同一收尾函数。
     LaunchedEffect(paneBackState.transitionState) {
         when (val st = paneBackState.transitionState) {
             is NavigationEventTransitionState.InProgress -> {
+                settleJob?.cancel()
                 gestureActive = true
                 gestureProgress.floatValue = st.latestEvent.progress
             }
 
             else -> if (gestureActive) {
-                // 手势结束：完成时 onBackCompleted 已把栈弹出（瞬时换页），取消则栈不变；
-                // 两种情况都把图层进度动画回 0（新顶从偏移处滑入 / 原页滑回原位）。
                 gestureActive = false
-                val start = gestureProgress.floatValue
-                if (start > 0f) {
-                    animate(initialValue = start, targetValue = 0f, animationSpec = tween(220)) { v, _ ->
-                        gestureProgress.floatValue = v
-                    }
-                }
+                settleGestureLayer()
             }
         }
     }
@@ -264,7 +284,7 @@ private fun PaneDividerHandle(
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
     var dragging by remember { mutableStateOf(false) }
-    val minPx = with(density) { 280.dp.toPx() }
+    val minPx = with(density) { snapPoints.first().toPx() }
     // 折叠/展开过渡帧容器可能极窄：上界不能小于下界，否则空区间崩溃。
     val maxPx = maxOf(minPx, with(density) { snapPoints.last().toPx() })
     val snapRadiusPx = with(density) { 36.dp.toPx() }
