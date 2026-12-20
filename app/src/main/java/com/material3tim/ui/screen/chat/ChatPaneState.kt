@@ -106,6 +106,30 @@ object ChatPaneState {
     fun updateListPaneWidth(width: Dp?) {
         listPaneWidth = width
     }
+
+    /** 折叠/展开迁移：整批替换 pane 栈（窄→宽时把整页路由拉回右栏，保持原顺序）。 */
+    fun migrate(entries: List<PaneEntry>) {
+        if (entries.isEmpty()) return
+        backStack = entries
+        lastChatId = entries.lastOrNull { it is PaneEntry.Chat }
+            ?.let { (it as PaneEntry.Chat).chatId }
+            ?: lastChatId
+    }
+}
+
+/** 整页路由 → pane 条目（不可迁移的返回 null）。 */
+internal fun Route.toPaneEntry(): PaneEntry? = when (this) {
+    is Route.ChatDetail -> PaneEntry.Chat(chatId, jumpToSeq, jumpToMsgId)
+    is Route.ContactDetail -> PaneEntry.Contact(contactId, chatId, uid, uin)
+    is Route.ChatInfo -> PaneEntry.GroupInfo(chatId)
+    else -> null
+}
+
+/** pane 条目 → 整页路由。 */
+internal fun PaneEntry.toRoute(): Route = when (this) {
+    is PaneEntry.Chat -> Route.ChatDetail(chatId, jumpToSeq, jumpToMsgId)
+    is PaneEntry.Contact -> Route.ContactDetail(contactId, chatId, uid, uin)
+    is PaneEntry.GroupInfo -> Route.ChatInfo(chatId)
 }
 
 private fun popToMain(navigator: Navigator) {

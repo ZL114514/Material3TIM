@@ -82,6 +82,8 @@ import com.material3tim.ui.screen.chat.CreateGroupScreen
 import com.material3tim.ui.screen.chat.ChatNoticeDetailScreen
 import com.material3tim.ui.screen.chat.GroupFilesScreen
 import com.material3tim.ui.screen.chat.ChatNoticeScreen
+import com.material3tim.ui.screen.chat.toPaneEntry
+import com.material3tim.ui.screen.chat.toRoute
 import com.material3tim.ui.screen.chat.ChatPager
 import com.material3tim.ui.screen.chat.ChatImageScreen
 import com.material3tim.ui.screen.chat.GroupAssistantScreen
@@ -158,6 +160,33 @@ fun M3TimRoot(
         LaunchedEffect(darkMode) { onDarkModeChanged(darkMode) }
 
         val navigator = rememberNavigator(Route.Main)
+        // 折叠/展开智能迁移：宽窄切换时把当前页面栈在「整页路由」与「右侧栏」之间搬运，
+        // 用户停留在同一内容上（窄屏整页聊天 → 展开进右栏；右栏内容 → 折叠变整页压栈）。
+        val splitPaneNow = com.material3tim.ui.util.shouldShowSplitPane()
+        LaunchedEffect(splitPaneNow) {
+            if (splitPaneNow) {
+                // 窄 → 宽：栈顶连续的聊天/资料/群信息整页路由拉回右侧栏（保持原顺序）。
+                val migratable = navigator.backStack.toList()
+                    .filterIsInstance<Route>()
+                    .drop(1)
+                    .takeLastWhile { route ->
+                        route is Route.ChatDetail || route is Route.ContactDetail || route is Route.ChatInfo
+                    }
+                if (migratable.isNotEmpty()) {
+                    repeat(migratable.size) { navigator.pop() }
+                    com.material3tim.ui.screen.chat.ChatPaneState.migrate(
+                        migratable.mapNotNull { it.toPaneEntry() },
+                    )
+                }
+            } else {
+                // 宽 → 窄：右侧栏栈自底向上压成整页路由，保持返回链。
+                val entries = com.material3tim.ui.screen.chat.ChatPaneState.backStack.toList()
+                if (entries.isNotEmpty()) {
+                    com.material3tim.ui.screen.chat.ChatPaneState.clear()
+                    entries.forEach { entry -> navigator.push(entry.toRoute()) }
+                }
+            }
+        }
         // 通知点击跳转：TimUiHook 从 Intent 里取出会话 id 后在这里消费并打开聊天页。
         val pendingChatId by
             com.material3tim.data.source.NavigationRequests.requests.collectAsStateWithLifecycle()

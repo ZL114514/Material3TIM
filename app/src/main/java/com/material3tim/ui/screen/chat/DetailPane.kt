@@ -157,10 +157,11 @@ private fun DetailPaneContent() {
     var suppressNextTransition by remember { mutableStateOf(false) }
     NavigationBackHandler(
         state = paneBackState,
-        isBackEnabled = ChatPaneState.backStack.size > 1,
+        // 首次打开右栏页面也进返回栈：返回先逐层弹出，只剩首个页面时再返回 = 清空右栏。
+        isBackEnabled = ChatPaneState.backStack.isNotEmpty(),
         onBackCompleted = {
             suppressNextTransition = true
-            ChatPaneState.back()
+            if (ChatPaneState.backStack.size > 1) ChatPaneState.back() else ChatPaneState.clear()
         },
     )
 
