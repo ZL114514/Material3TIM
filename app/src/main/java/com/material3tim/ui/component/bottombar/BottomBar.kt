@@ -181,6 +181,9 @@ private fun WithMiuixTheme(content: @Composable () -> Unit) {
     } else {
         val controller = com.material3tim.ui.theme.buildMiuixThemeController(
             com.material3tim.ui.theme.ThemeController.getAppSettings(),
+            // MD 模式下对齐 Material 取色：keyColor==0 也回落系统 Monet 种子，
+            // 底栏强调色与全局 MD 主题同源。
+            matchMaterial = true,
         )
         top.yukonga.miuix.kmp.theme.MiuixTheme(controller = controller, content = content)
     }
