@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBars
@@ -525,17 +526,37 @@ fun MainScreen(
             // innerPadding 底部退化为系统导航栏 inset，页面内容 bottom padding 随之为 0。
             val bottomBar = @Composable {
                 if (showNavigationBar) {
-                    // 悬浮底栏在整个窗口底部居中：折叠双屏姿态下窗口中心 = 铰链位置，
-                    // 不再收窄到左侧列表栏（宽度恒定的工具条跨铰链对称展示）。
-                    Box(modifier = Modifier.fillMaxWidth()) {
-                        BottomBar(
-                            style = bottomBarStyle,
-                            blurBackdrop = blurBackdrop,
-                            backdrop = backdrop,
-                            navigationBadge = navigationBadge,
-                            modifier = Modifier.align(Alignment.BottomCenter),
-                            onProfileLongPress = onProfileLongPress,
-                        )
+                    // 宽屏双栏 + 悬浮风格：悬浮底栏固定在左侧列表栏宽度内（不横跨右侧详情栏）；
+                    // 栏宽由 ChatPager 发布（双栏未激活时为 null，全宽展示）。
+                    val paneListWidth = com.material3tim.ui.screen.chat.ChatPaneState.listPaneWidth
+                    if (paneListWidth != null) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .width(paneListWidth),
+                        ) {
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                                BottomBar(
+                                    style = bottomBarStyle,
+                                    blurBackdrop = blurBackdrop,
+                                    backdrop = backdrop,
+                                    navigationBadge = navigationBadge,
+                                    modifier = Modifier.align(Alignment.BottomCenter),
+                                    onProfileLongPress = onProfileLongPress,
+                                )
+                            }
+                        }
+                    } else {
+                        Box(modifier = Modifier.fillMaxWidth()) {
+                            BottomBar(
+                                style = bottomBarStyle,
+                                blurBackdrop = blurBackdrop,
+                                backdrop = backdrop,
+                                navigationBadge = navigationBadge,
+                                modifier = Modifier.align(Alignment.BottomCenter),
+                                onProfileLongPress = onProfileLongPress,
+                            )
+                        }
                     }
                 }
             }
