@@ -45,6 +45,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
+
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.Layout
@@ -70,19 +72,35 @@ private fun ScrollableFloatingToolbar(
     shape: Shape = CircleShape,
     edgePadding: Dp = 8.dp,
     maxWidth: Dp = 348.dp,
-    shadowElevation: Dp = 6.dp,
+    shadowElevation: Dp = 2.dp,
 ) {
     val scrollState = rememberScrollState()
+    // 机制（真机逐项验证）：阴影 outline 由 graphicsLayer 层自身的 shape/尺寸决定
+    // （= 胶囊）；阴影像素由 HWUI 投射进宿主 LayoutNode 的布局 bounds——四向外扩
+    // 2 倍 elevation 的 padding 就是给像素的四周落区（单侧外扩 = 其余方向被裁）。
+    val shadowRoom = shadowElevation * 2
     Surface(
         // 与 Launcher3 WidgetPickerColors.toolbarBackground 一致。
         // 图标宽度相等：切换选中项 = 一个 tab 加图标宽、另一个减同宽，总宽不变；
         // animateContentSize 仅兜底选中态字体强调的细微宽度差。
         color = MaterialTheme.colorScheme.surfaceBright,
-        shadowElevation = shadowElevation,
         shape = shape,
         modifier = modifier
             .wrapContentSize(align = Alignment.Center)
-            .animateContentSize(),
+            .animateContentSize()
+            // elevation 阴影由 HWUI 投射进宿主 LayoutNode 的绘制表面，该表面 =
+            // 布局 bounds（LayerOutsets 只作用于离屏提升、对阴影无效——官方文档
+            // does not affect shadowElevation）。给阴影像素留布局内落区必须扩
+            // 布局 bounds，这是此类阴影的正确写法而非 hack。
+            .padding(shadowRoom)
+            .graphicsLayer {
+                this.shadowElevation = shadowElevation.toPx()
+                this.shape = shape
+                clip = false
+                // 纯黑环境光/spot 阴影色：系统默认是带透明的主题灰，深色不突出。
+                ambientShadowColor = Color.Black
+                spotShadowColor = Color.Black
+            },
     ) {
         ScrollableTabsLayout(
             tabs = tabs,
